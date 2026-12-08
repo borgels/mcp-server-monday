@@ -153,6 +153,16 @@ export function itemData(
   };
 }
 
+/** The answer to ItemContext: an item with its board's columns and its column values (people kept). */
+export function itemContextData(item: { id: string; column_values: unknown[] }, columns: unknown[] = COLUMNS, boardId = '1001') {
+  return { items: [{ id: item.id, board: { id: boardId, columns }, column_values: item.column_values }] };
+}
+
+/** The answer to ItemContextAs: ItemContext and the person's user. */
+export function itemContextAsData(item: { id: string; column_values: unknown[] }, user: Record<string, unknown>, columns: unknown[] = COLUMNS) {
+  return { ...itemContextData(item, columns), users: [{ status: 'ACTIVE', is_guest: false, is_view_only: false, ...user }] };
+}
+
 export function itemsPageData(items: unknown[], cursor: string | null = null) {
   return { boards: [{ items_page: { cursor, items } }] };
 }
@@ -203,7 +213,7 @@ export function auditLines(path: string): Array<Record<string, unknown>> {
 /** Answers for the requests the common calls make: get_item on any id, create_item and update_item on board 1001. */
 export const STANDARD_ROUTES: Record<string, Stub> = {
   Item: { body: { items: [{ ...itemData('2001', 'n'), parent_item: null, subitems: [], updates: [] }] } },
-  ItemBoard: { body: { items: [{ id: '2001', board: { id: '1001' } }] } },
+  ItemContext: { body: itemContextData(itemData('2001', 'n')) },
   BoardColumns: { body: columnsData() },
   CreateItem: { body: { create_item: itemData('2002', 'n') } },
   ChangeValues: { body: { change_multiple_column_values: itemData('2001', 'n') } },
@@ -223,6 +233,7 @@ export function standardAnswer(init?: RequestInit): Response {
 export const UNIVERSAL_ROUTES: Record<string, Stub> = {
   ...STANDARD_ROUTES,
   UserByEmail: { body: { users: [{ id: '11', email: 'anna@example-co.test', status: 'ACTIVE', is_guest: false, is_view_only: false }] } },
+  ItemContextAs: { body: itemContextAsData(itemData('2001', 'n'), { id: '11', email: 'anna@example-co.test' }) },
   Workspaces: { body: { workspaces: [{ id: '501', name: 'Projects', kind: 'open', description: null, state: 'active' }] } },
   Boards: {
     body: {

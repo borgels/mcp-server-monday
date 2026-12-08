@@ -53,6 +53,18 @@ export interface MondayClientOptions {
   allowCustomBaseUrl?: boolean;
   /** Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
+  /** The clock, for the daily limit (ms since 1970). Injectable for tests. */
+  now?: () => number;
+}
+
+/** Our text for a request not sent because the account's daily limit at monday.com is used up. */
+export const DAILY_LIMIT_REFUSED =
+  "Refused: the account's daily limit of API requests at monday.com is used up; it resets at midnight UTC. Nothing was sent.";
+
+/** The next midnight UTC after a moment (ms since 1970). */
+export function nextMidnightUtc(at: number): number {
+  const day = new Date(at);
+  return Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate() + 1);
 }
 
 /** Header that carries the token: monday.com takes the bare token in Authorization. */
@@ -155,6 +167,10 @@ interface Answered {
  * failures; writes are never retried. A missing token only fails when a
  * request is made, so the tool list can be read without credentials.
  *
+ * monday.com limits the requests an account may make per day; once it answers
+ * that the limit is used up, the client sends nothing more until midnight UTC
+ * and refuses with its own text instead (DAILY_LIMIT_REFUSED).
+ *
  * Each client owns a SecretRedactor holding its own token and header;
  * errors raised by the client, and the audit and tool results of calls made
  * through it, are redacted with it.
@@ -172,6 +188,12 @@ export class MondayClient implements UpstreamClient {
   private readonly retryBudgetMs: number;
   private readonly semaphore: Semaphore;
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly now: () => number;
+  /**
+   * Until when (ms since 1970) the account's daily limit of requests is used up: set when monday.com answers
+   * DAILY_LIMIT_EXCEEDED, to the next midnight UTC, when monday.com resets it. Until then nothing more is sent.
+   */
+  private dailyLimitUntil = 0;
 
   constructor(options: MondayClientOptions = {}) {
     const credentialEnv = options.credentialEnv ?? process.env;
@@ -208,6 +230,7 @@ export class MondayClient implements UpstreamClient {
     this.retryBaseDelayMs = intOption('retryBaseDelayMs', options.retryBaseDelayMs, undefined, 500, 0, 60_000);
     this.retryBudgetMs = intOption('retryBudgetMs', options.retryBudgetMs, undefined, 10_000, 0, 600_000);
     this.sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    this.now = options.now ?? Date.now;
   }
 
   /** The GraphQL address: /v2 on the base URL. */
@@ -246,6 +269,19 @@ export class MondayClient implements UpstreamClient {
   }
 
   private async graphql<T>(document: string, variables: Record<string, unknown>, read: boolean): Promise<T> {
+    // The daily limit is the account's: once monday.com has said it is used up, nothing is sent until it resets.
+    if (this.now() < this.dailyLimitUntil) throw new NotSentError(DAILY_LIMIT_REFUSED);
+    try {
+      return await this.send<T>(document, variables, read);
+    } catch (error) {
+      if (error instanceof MondayGraphqlError && error.codes.includes('DAILY_LIMIT_EXCEEDED')) {
+        this.dailyLimitUntil = nextMidnightUtc(this.now());
+      }
+      throw error;
+    }
+  }
+
+  private async send<T>(document: string, variables: Record<string, unknown>, read: boolean): Promise<T> {
     const url = this.graphqlUrl;
     const init: RequestInit = { method: 'POST', headers: this.headers(), body: JSON.stringify({ query: document, variables }) };
     const result = await this.execute(read, url, init, async response => {
@@ -255,6 +291,9 @@ export class MondayClient implements UpstreamClient {
           status: response.status,
           requestId: requestIdFrom(response.headers),
         });
+      }
+      if (response.status === 429 && (await saysDailyLimit(response))) {
+        throw new MondayGraphqlError(['DAILY_LIMIT_EXCEEDED'], { status: 429, requestId: requestIdFrom(response.headers) });
       }
       if (!response.ok) {
         // The body is monday.com's text: it is never read into an error, a result or an audit record.
@@ -466,6 +505,25 @@ class Semaphore {
         this.active -= 1;
       }
     };
+  }
+}
+
+/** The most of a 429 answer read to see whether it is the daily limit. */
+const LIMIT_BODY_BYTES = 64 * 1024;
+
+/**
+ * Whether a 429 answer says the account's daily limit is used up (error code DAILY_LIMIT_EXCEEDED). Only that code is
+ * looked for; nothing else of the body is kept. A body that cannot be read says no.
+ */
+async function saysDailyLimit(response: Response): Promise<boolean> {
+  try {
+    const { bytes, exceeded } = await readUpTo(response, LIMIT_BODY_BYTES);
+    if (exceeded) return false;
+    const body = JSON.parse(new TextDecoder().decode(bytes)) as { errors?: unknown; error_code?: unknown };
+    if (body?.error_code === 'DAILY_LIMIT_EXCEEDED') return true;
+    return Array.isArray(body?.errors) && body.errors.some(entry => graphqlErrorCode(entry) === 'DAILY_LIMIT_EXCEEDED');
+  } catch {
+    return false;
   }
 }
 

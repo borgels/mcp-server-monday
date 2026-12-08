@@ -29,12 +29,19 @@ const ITEM = `id name state created_at updated_at url
 
 const PAGE = 'cursor items';
 
+/** The fields of a user that say whether the person may work through the token (items.ts, personFromUsers). */
+const USER_CHECK = 'id email status is_guest is_view_only';
+
+/** What a change to one item needs: its board's id and columns, and its people values. */
+const ITEM_CONTEXT = `id board { id columns { id title type settings } }
+    column_values { id ... on PeopleValue { persons_and_teams { id kind } } }`;
+
 export const READ_QUERIES = Object.freeze({
   me: `query Me {
   me { id name email account { id name slug } }
 }`,
   userByEmail: `query UserByEmail($emails: [String!]) {
-  users(emails: $emails, limit: 5) { id email status is_guest is_view_only }
+  users(emails: $emails, limit: 5) { ${USER_CHECK} }
 }`,
   updateAuthor: `query UpdateAuthor($ids: [ID!]) {
   updates(ids: $ids, limit: 1) { id creator_id }
@@ -78,8 +85,14 @@ export const READ_QUERIES = Object.freeze({
     updates(limit: $updates) { id text_body created_at creator { id name } }
   }
 }`,
-  itemBoard: `query ItemBoard($ids: [ID!]) {
-  items(ids: $ids) { id board { id } }
+  // An item's board with its columns, and the item's people values, in one request (a change needs all three).
+  itemContext: `query ItemContext($ids: [ID!]) {
+  items(ids: $ids) { ${ITEM_CONTEXT} }
+}`,
+  // The same, and the person's user by email, for a change made for a person from the host.
+  itemContextAs: `query ItemContextAs($ids: [ID!], $emails: [String!]) {
+  items(ids: $ids) { ${ITEM_CONTEXT} }
+  users(emails: $emails, limit: 5) { ${USER_CHECK} }
 }`,
   updates: `query Updates($ids: [ID!], $limit: Int!, $page: Int!) {
   items(ids: $ids) {
