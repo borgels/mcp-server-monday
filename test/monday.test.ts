@@ -218,7 +218,7 @@ describe('board_summary', () => {
 describe('my_items', () => {
   it('finds the items the person is on in any people column, leaving out what is done', async () => {
     const { gw, fetchImpl } = gateway({
-      UserByEmail: { body: { users: [{ id: '41', email: 'mette@example-co.test', status: 'ACTIVE' }] } },
+      UserByEmail: { body: { users: [{ id: '41', email: 'mette@example-co.test', status: 'ACTIVE', is_guest: false, is_view_only: false }] } },
       Board: { body: boardData() },
       ItemsPage: {
         body: itemsPageData([
@@ -239,6 +239,50 @@ describe('my_items', () => {
     const { gw } = gateway({ UserByEmail: { body: { users: [{ id: '41', email: 'mette@example-co.test', status: 'INACTIVE' }] } } });
     const result = await gw.callTool('my_items', {}, { actAs: { email: 'mette@example-co.test' } });
     expect(result).toMatchObject({ isError: true, actAsRefused: 'no_user' });
+  });
+});
+
+describe('the person', () => {
+  const user = (flags: Record<string, unknown>) => ({
+    UserByEmail: { body: { users: [{ id: '41', email: 'mette@example-co.test', status: 'ACTIVE', ...flags }] } },
+    BoardColumns: { body: columnsData() },
+    CreateItem: { body: { create_item: itemData('2002', 'n') } },
+  });
+
+  it('must be a member or an admin: a viewer, a guest or a user without the flags is no user, and nothing is sent', async () => {
+    for (const flags of [{ is_guest: true, is_view_only: false }, { is_guest: false, is_view_only: true }, {}]) {
+      const { gw, fetchImpl } = gateway(user(flags));
+      const result = await gw.callTool('create_item', { boardId: '1001', name: 'n' }, { actAs: { email: 'mette@example-co.test' } });
+      expect(result, JSON.stringify(flags)).toMatchObject({ isError: true, actAsRefused: 'no_user' });
+      expect(fetchImpl.mock.calls.some(([, init]) => opName(init) === 'CreateItem')).toBe(false);
+    }
+    const { gw } = gateway(user({ is_guest: false, is_view_only: false }));
+    const ok = await gw.callTool('create_item', { boardId: '1001', name: 'n' }, { actAs: { email: 'mette@example-co.test' } });
+    expect(ok.isError).toBeUndefined();
+  });
+
+  it("edits only the person's own update with a person, and asks monday.com nothing extra without one", async () => {
+    const routes = (creator: string) => ({
+      ...user({ is_guest: false, is_view_only: false }),
+      UpdateAuthor: { body: { updates: [{ id: '3002', creator_id: creator }] } },
+      EditUpdate: { body: { edit_update: { id: '3002' } } },
+    });
+    const asPerson = { actAs: { email: 'mette@example-co.test' } };
+    const others = gateway(routes('11'));
+    const refused = await others.gw.callTool('edit_update', { updateId: '3002', body: 'new' }, asPerson);
+    expect(refused.isError).toBe(true);
+    expect(texts(refused)[0]).toContain("only the person's own updates");
+    expect(others.fetchImpl.mock.calls.some(([, init]) => opName(init) === 'EditUpdate')).toBe(false);
+
+    const own = gateway(routes('41'));
+    expect((await own.gw.callTool('edit_update', { updateId: '3002', body: 'new' }, asPerson)).isError).toBeUndefined();
+
+    const missing = gateway({ ...routes('41'), UpdateAuthor: { body: { updates: [] } } });
+    expect((await missing.gw.callTool('edit_update', { updateId: '3002', body: 'new' }, asPerson)).isError).toBe(true);
+
+    const token = gateway(routes('11'));
+    expect((await token.gw.callTool('edit_update', { updateId: '3002', body: 'new' })).isError).toBeUndefined();
+    expect(token.fetchImpl.mock.calls.map(([, init]) => opName(init))).toEqual(['EditUpdate']);
   });
 });
 

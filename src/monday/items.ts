@@ -42,8 +42,10 @@ const NO_ITEM = 'Refused: monday.com did not find that item, or the token has no
 /**
  * The monday.com user id of the person the call is made for. With an `actAs`
  * from the host: the one active user with that email (exact, case-insensitive
- * match), else ActAsRefusedError('no_user'). Without one: the token's own
- * user.
+ * match) who is a member or an admin, else ActAsRefusedError('no_user'). A
+ * viewer or a guest counts as no user: in monday.com a viewer cannot change
+ * anything and a guest sees only the boards shared with them, so neither may
+ * work through the token. Without an `actAs`: the token's own user.
  */
 export async function personId(client: UpstreamClient): Promise<string> {
   const actAs = currentActAs();
@@ -61,6 +63,10 @@ export async function personId(client: UpstreamClient): Promise<string> {
       user.email.trim().toLowerCase() === actAs.email &&
       user.status === 'ACTIVE',
   );
+  // Only a member or an admin: both flags must say so (a missing flag is not taken as false).
+  if (matches.length === 1 && (matches[0]?.is_guest !== false || matches[0]?.is_view_only !== false)) {
+    throw new ActAsRefusedError('no_user');
+  }
   const id = matches.length === 1 ? idOf(matches[0]?.id) : null;
   if (id === null) throw new ActAsRefusedError('no_user');
   return id;
@@ -704,8 +710,22 @@ export async function addUpdate(client: UpstreamClient, input: { itemId: string;
   return { update: slim(data.create_update) };
 }
 
+const NOT_OWN_UPDATE =
+  "Refused: the update was written by someone else; only the person's own updates can be changed. Nothing was sent.";
+
+/**
+ * With a person from the host the edit is made with the token, which may edit the token's user's updates: so the
+ * update must have been written by the person, or nothing is sent. Without a person monday.com itself lets the token's
+ * user edit only their own.
+ */
 export async function editUpdate(client: UpstreamClient, input: { updateId: string; body: string }) {
-  await changeAsPerson(client);
+  const person = await changeAsPerson(client);
+  if (person !== undefined) {
+    const found = await client.query<Data>('updateAuthor', { ids: [input.updateId] });
+    const update = first(found.updates);
+    if (!update) throw new NotSentError('Refused: monday.com did not find that update, or the token has no access to it; nothing was sent.');
+    if (idOf(update.creator_id) !== person) throw new NotSentError(NOT_OWN_UPDATE);
+  }
   const data = await client.mutate<Data>('editUpdate', { id: input.updateId, body: input.body });
   return { update: slim(data.edit_update) };
 }

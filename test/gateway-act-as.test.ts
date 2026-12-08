@@ -50,7 +50,7 @@ function gateway(refuse?: ActAsRefusedError) {
       case 'UserByEmail': {
         const email = String((variables.emails as string[])[0]);
         const id = USERS[email];
-        return json({ data: { users: id ? [{ id, email, status: 'ACTIVE' }] : [] } });
+        return json({ data: { users: id ? [{ id, email, status: 'ACTIVE', is_guest: false, is_view_only: false }] : [] } });
       }
       case 'Me':
         return json({ data: { me: { id: '11', name: 'Token Owner', email: 'owner@demobyg.test', account: { id: '1', name: 'x', slug: 'x' } } } });
