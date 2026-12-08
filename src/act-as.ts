@@ -46,7 +46,7 @@ export const ACT_AS_REFUSALS: readonly ActAsRefusal[] = Object.freeze(['invalid'
 /** Our own fixed texts for a refusal; never the email, never the vendor's text. */
 export const ACT_AS_TEXTS: Readonly<Record<ActAsRefusal, string>> = Object.freeze({
   invalid: 'Refused: the person to act as is not a valid email address; nothing was sent.',
-  no_user: 'Refused: the person has no single active user in the system with that email; nothing was changed.',
+  no_user: 'Refused: the person has no single active user in the system with that email who may work there; nothing was changed.',
   not_permitted: 'Refused: the key may not act as another user in the system; nothing was changed.',
 });
 

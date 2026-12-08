@@ -34,7 +34,10 @@ export const READ_QUERIES = Object.freeze({
   me { id name email account { id name slug } }
 }`,
   userByEmail: `query UserByEmail($emails: [String!]) {
-  users(emails: $emails, limit: 5) { id email status }
+  users(emails: $emails, limit: 5) { id email status is_guest is_view_only }
+}`,
+  updateAuthor: `query UpdateAuthor($ids: [ID!]) {
+  updates(ids: $ids, limit: 1) { id creator_id }
 }`,
   workspaces: `query Workspaces($limit: Int!, $page: Int!) {
   workspaces(limit: $limit, page: $page, state: active) { id name kind description }

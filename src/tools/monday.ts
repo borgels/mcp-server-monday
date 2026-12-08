@@ -193,7 +193,8 @@ const labelsFlag = z
   .describe('Create a status or dropdown label that does not exist yet (default false). Changes the board.');
 
 const WRITE_NOTE = 'Off unless writes are enabled (MONDAY_ENABLE_WRITES, or the gateway host policy enableWrites).';
-const ACT_AS_NOTE = 'Made with the token; with a person from the host it is made only when the person has a monday.com user.';
+const ACT_AS_NOTE =
+  'Made with the token; with a person from the host it is made only when the person is a member or admin in monday.com (not a viewer or guest).';
 const BATCH_NOTE =
   'Every row is checked against the board before anything is sent; the answer has one outcome per row: ok, failed (not changed, with the reason) or unknown (may have been changed: check it before repeating it). Repeat only failed rows.';
 
@@ -669,12 +670,12 @@ export const MONDAY_TOOLS: ToolDefinition[] = [
   defineTool({
     name: 'monday_edit_update',
     title: 'Edit update',
-    description: `Change the text of an update (only the token's user's own updates). ${ACT_AS_NOTE} ${WRITE_NOTE}`,
+    description: `Change the text of an update: only the person's own (with a person from the host, one the person wrote; without, one the token's user wrote). ${ACT_AS_NOTE} ${WRITE_NOTE}`,
     inputShape: { updateId: numericId('Update id.'), body: updateBody },
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Edited update.',
-    upstream: [read('userByEmail'), write('editUpdate')],
+    upstream: [read('userByEmail'), read('updateAuthor'), write('editUpdate')],
     functions: [],
     handler: async (client, input) => editUpdate(client, input),
   }),

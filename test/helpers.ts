@@ -222,7 +222,7 @@ export function standardAnswer(init?: RequestInit): Response {
 /** An answer for every document the server sends, in the form monday.com documents (invented data). */
 export const UNIVERSAL_ROUTES: Record<string, Stub> = {
   ...STANDARD_ROUTES,
-  UserByEmail: { body: { users: [{ id: '11', email: 'anna@example-co.test', status: 'ACTIVE' }] } },
+  UserByEmail: { body: { users: [{ id: '11', email: 'anna@example-co.test', status: 'ACTIVE', is_guest: false, is_view_only: false }] } },
   Workspaces: { body: { workspaces: [{ id: '501', name: 'Projects', kind: 'open', description: null, state: 'active' }] } },
   Boards: {
     body: {
