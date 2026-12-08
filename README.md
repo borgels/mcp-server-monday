@@ -20,9 +20,13 @@ Reads:
 | `monday_list_workspaces` | Active workspaces. |
 | `monday_list_boards` | Boards, most recently used first, optionally in one workspace. |
 | `monday_get_board` | One board: groups, columns (with the labels of each status column and which count as done) and owners. |
-| `monday_list_items` | Items on a board, filtered by group, words in the name, people, status labels and a date range; a page at a time with a cursor. |
+| `monday_list_items` | Items on a board, filtered by group, words in the name, people, status labels and a date range (a date column, or a timeline by its last day); a page at a time with a cursor. |
 | `monday_get_item` | One item with its column values, subitems and latest updates, in a fixed form. |
-| `monday_my_items` | The items the person is assigned to, on given boards or the most recently used ones, without what is done. |
+| `monday_my_items` | The items and subitems the person is on, across given boards or the most recently used ones, each with its earliest date or timeline day, without what is done. |
+| `monday_workload` | Per person across boards: open items, how many are past their date and how many are due this week. |
+| `monday_deadlines` | The items due in a period (default this week) across boards, by date and timeline columns, earliest first. |
+| `monday_search_items` | Items whose name holds the words, across boards. |
+| `monday_time_report` | Time tracked in time tracking columns per person, board and item, optionally inside a period. |
 | `monday_board_summary` | How a board stands: items per group, status label and person, how many are done, and what is past its date. |
 | `monday_list_updates` | The updates (comments) on an item, with replies. |
 | `monday_list_users` | Users, found by name or email, with their teams. |
@@ -178,7 +182,7 @@ monday.com limits how much an account can call its API, also through this server
 - **Complexity**: each query costs points; a token has a budget per minute. Reads that were refused for the budget are tried again after the wait monday.com gives (`retry_in_seconds`); changes are never repeated.
 - **Requests per minute** and **concurrent requests** per account, by plan.
 
-A refused call names the limit in our own words (`DAILY_LIMIT_EXCEEDED`, `COMPLEXITY_BUDGET_EXHAUSTED` and the like). Once monday.com has said the daily limit is used up, the client sends nothing more until midnight UTC, when monday.com resets it, and refuses with its own text instead; a batch then stops costing calls row by row. The change tools ask for what they need in as few requests as they can: `set_status`, `assign_item`, and `update_item` without `boardId` read the item, its board's columns and (with a person) the person in one request, then make the change, so they cost two calls. `board_summary` reads up to 2,000 items in pages of 500, and `my_items` looks at up to 10 boards, so each is a handful of calls.
+A refused call names the limit in our own words (`DAILY_LIMIT_EXCEEDED`, `COMPLEXITY_BUDGET_EXHAUSTED` and the like). Once monday.com has said the daily limit is used up, the client sends nothing more until midnight UTC, when monday.com resets it, and refuses with its own text instead; a batch then stops costing calls row by row. The change tools ask for what they need in as few requests as they can: `set_status`, `assign_item`, and `update_item` without `boardId` read the item, its board's columns and (with a person) the person in one request, then make the change, so they cost two calls. `board_summary` reads up to 2,000 items in pages of 500. The tools across boards (`my_items`, `workload`, `deadlines`, `search_items`, `time_report`) look at up to 10 boards, read one page per board (and per date or timeline column for `deadlines`, per subitem board for `my_items`), and make at most 25 requests per call; when that was not enough to read everything, their answer says `complete: false`.
 
 The server sends API version `2026-10` by default; set `MONDAY_API_VERSION` to use another supported version. Check monday.com's API changelog for changes to authentication in later versions before you move to them.
 

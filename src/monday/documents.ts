@@ -72,6 +72,31 @@ export const READ_QUERIES = Object.freeze({
     }
   }
 }`,
+  // Items with the item they are a subitem of (null on a board's own items): for my_items across a board and its subitems.
+  myItemsPage: `query MyItemsPage($ids: [ID!], $limit: Int!, $queryParams: ItemsQuery) {
+  boards(ids: $ids) {
+    items_page(limit: $limit, query_params: $queryParams) {
+      ${PAGE} { ${ITEM} parent_item { id name } }
+    }
+  }
+}`,
+  // Items with their time tracking sessions (who started each, when it started and ended), for time_report.
+  timeItemsPage: `query TimeItemsPage($ids: [ID!], $limit: Int!) {
+  boards(ids: $ids) {
+    items_page(limit: $limit) {
+      cursor items {
+        id name state url
+        column_values(types: [time_tracking]) {
+          id column { title }
+          ... on TimeTrackingValue { duration running started_at history { started_user_id started_at ended_at } }
+        }
+      }
+    }
+  }
+}`,
+  usersByIds: `query UsersByIds($ids: [ID!], $limit: Int!) {
+  users(ids: $ids, limit: $limit) { id name }
+}`,
   nextItemsPage: `query NextItemsPage($cursor: String!, $limit: Int!) {
   next_items_page(cursor: $cursor, limit: $limit) {
     ${PAGE} { ${ITEM} }

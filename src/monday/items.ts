@@ -121,7 +121,7 @@ function toBoardColumn(raw: unknown): BoardColumn | null {
   return { id, title: str(value.title) ?? '', type: str(value.type) ?? 'unknown', settings: value.settings };
 }
 
-function columnsOf(board: Data): BoardColumn[] {
+export function columnsOf(board: Data): BoardColumn[] {
   return (Array.isArray(board.columns) ? board.columns : []).map(toBoardColumn).filter((c): c is BoardColumn => c !== null);
 }
 
@@ -150,9 +150,10 @@ function pickColumn(columns: readonly BoardColumn[], types: readonly string[], k
   return ofType[0] as BoardColumn;
 }
 
-const STATUS_TYPES = ['status', 'color'];
-const PEOPLE_TYPES = ['people', 'multiple-person', 'person'];
-const DATE_TYPES = ['date'];
+export const STATUS_TYPES = ['status', 'color'];
+export const PEOPLE_TYPES = ['people', 'multiple-person', 'person'];
+export const DATE_TYPES = ['date'];
+export const TIMELINE_TYPES = ['timeline'];
 
 function userIdOf(entry: string | number, me: () => string, field: string): string {
   const text = String(entry).trim();
@@ -289,12 +290,22 @@ export async function listItems(client: UpstreamClient, input: ListItemsInput) {
       rules.push({ column_id: column.id, compare_value: indices, operator: 'any_of' });
     }
     if (input.dueFrom !== undefined || input.dueTo !== undefined) {
-      const column = pickColumn(columns, DATE_TYPES, input.dateColumnId, 'date');
-      rules.push({
-        column_id: column.id,
-        compare_value: [input.dueFrom ?? '1970-01-01', input.dueTo ?? '2999-12-31'],
-        operator: 'between',
-      });
+      const column = pickColumn(columns, [...DATE_TYPES, ...TIMELINE_TYPES], input.dateColumnId, 'date or timeline');
+      if (TIMELINE_TYPES.includes(column.type)) {
+        // A timeline is due on its last day: compared by its end date, as monday.com documents for timeline rules.
+        if (input.dueFrom !== undefined) {
+          rules.push({ column_id: column.id, compare_value: ['EXACT', input.dueFrom], operator: 'greater_than_or_equals', compare_attribute: 'END_DATE' });
+        }
+        if (input.dueTo !== undefined) {
+          rules.push({ column_id: column.id, compare_value: ['EXACT', input.dueTo], operator: 'lower_than_or_equal', compare_attribute: 'END_DATE' });
+        }
+      } else {
+        rules.push({
+          column_id: column.id,
+          compare_value: [input.dueFrom ?? '1970-01-01', input.dueTo ?? '2999-12-31'],
+          operator: 'between',
+        });
+      }
     }
   }
   const data = await client.query<Data>('itemsPage', {
@@ -433,7 +444,7 @@ export async function boardSummary(client: UpstreamClient, input: { boardId: str
   const today = input.today ?? todayUtc();
   const statusColumns = board.columns.filter(column => STATUS_TYPES.includes(column.type));
   const peopleColumns = board.columns.filter(column => PEOPLE_TYPES.includes(column.type));
-  const dateColumns = board.columns.filter(column => DATE_TYPES.includes(column.type) || column.type === 'timeline');
+  const dateColumns = board.columns.filter(column => DATE_TYPES.includes(column.type) || TIMELINE_TYPES.includes(column.type));
 
   const groups = board.groups.map(group => ({ id: group.id, title: group.title, count: 0 }));
   const statuses = statusColumns.map(column => ({ columnId: column.id, title: column.title, counts: new Map<string, number>(), done: 0 }));
@@ -505,53 +516,6 @@ export async function boardSummary(client: UpstreamClient, input: { boardId: str
     overdueCount,
     overdue: overdue.sort((a, b) => a.date.localeCompare(b.date)),
   };
-}
-
-/** The most boards my_items looks in. */
-export const MY_ITEMS_MAX_BOARDS = 10;
-
-/**
- * The items the person is assigned in a people column, on the boards given or
- * on the boards most recently used (up to MY_ITEMS_MAX_BOARDS). Items whose
- * first status column counts as done are left out unless includeDone.
- */
-export async function myItems(client: UpstreamClient, input: { boardIds?: string[]; includeDone?: boolean; limit?: number }) {
-  const person = await personId(client);
-  let boardIds = input.boardIds;
-  if (!boardIds || boardIds.length === 0) {
-    const listed = await listBoards(client, { limit: MY_ITEMS_MAX_BOARDS });
-    boardIds = listed.boards
-      .map(board => idOf(board.id))
-      .filter((id): id is string => id !== null)
-      .slice(0, MY_ITEMS_MAX_BOARDS);
-  }
-  const limit = input.limit ?? 100;
-  const out: Array<{ id: string; name: string | null; items: Item[]; more: boolean }> = [];
-  if (boardIds.length === 0) return { personId: person, boards: out };
-  const data = await client.query<Data>('board', { ids: boardIds });
-  const boards = Array.isArray(data.boards) ? data.boards.map(obj) : [];
-  for (const board of boards) {
-    const boardId = idOf(board.id);
-    if (boardId === null) continue;
-    const columns = columnsOf(board);
-    const peopleColumns = columns.filter(column => PEOPLE_TYPES.includes(column.type));
-    if (peopleColumns.length === 0) continue;
-    const page = await client.query<Data>('itemsPage', {
-      ids: [boardId],
-      limit,
-      queryParams: {
-        rules: peopleColumns.map(column => ({ column_id: column.id, compare_value: [`person-${person}`], operator: 'any_of' })),
-        operator: 'or',
-      },
-    });
-    const itemsPage = obj(first(page.boards)?.items_page);
-    const firstStatus = columns.find(column => STATUS_TYPES.includes(column.type));
-    const items = toItems(itemsPage.items).filter(
-      item => input.includeDone || !firstStatus || item.columns.find(column => column.id === firstStatus.id)?.done !== true,
-    );
-    if (items.length > 0) out.push({ id: boardId, name: str(board.name), items, more: str(itemsPage.cursor) !== null });
-  }
-  return { personId: person, boards: out };
 }
 
 // ---------------------------------------------------------------------------
