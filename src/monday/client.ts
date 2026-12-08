@@ -53,6 +53,11 @@ export interface MondayClientOptions {
   allowCustomBaseUrl?: boolean;
   /** Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * A person's own access instead of apiKey (src/monday/oauth.ts): the token is asked for before each request and sent
+   * as `Authorization: Bearer <token>`. Only the gateway sets it.
+   */
+  tokenSource?: { accessToken(): Promise<string> };
   /** The clock, for the daily limit (ms since 1970). Injectable for tests. */
   now?: () => number;
 }
@@ -178,6 +183,7 @@ interface Answered {
 export class MondayClient implements UpstreamClient {
   readonly redactor: SecretRedactor;
   private readonly apiKey?: string;
+  private readonly tokenSource?: { accessToken(): Promise<string> };
   readonly baseUrl: string;
   readonly apiVersion: string;
   private readonly fetchImpl: typeof fetch;
@@ -197,7 +203,8 @@ export class MondayClient implements UpstreamClient {
 
   constructor(options: MondayClientOptions = {}) {
     const credentialEnv = options.credentialEnv ?? process.env;
-    this.apiKey = options.apiKey ?? readEnvString('MONDAY_API_KEY', credentialEnv);
+    this.tokenSource = options.tokenSource;
+    this.apiKey = options.tokenSource ? undefined : (options.apiKey ?? readEnvString('MONDAY_API_KEY', credentialEnv));
     this.redactor = new SecretRedactor().addHeader(API_KEY_HEADER).addSecret(this.apiKey);
     const baseUrl = options.baseUrl ?? readEnvString('MONDAY_BASE_URL', credentialEnv);
     this.baseUrl = trimTrailingSlash(baseUrl ?? DEFAULT_BASE_URL);
@@ -255,8 +262,9 @@ export class MondayClient implements UpstreamClient {
     return this.graphql<T>(document, variables, false);
   }
 
-  private headers(): Record<string, string> {
-    if (!this.apiKey) {
+  private async headers(): Promise<Record<string, string>> {
+    const authorization = this.tokenSource ? `Bearer ${await this.tokenSource.accessToken()}` : this.apiKey;
+    if (!authorization) {
       throw new NotSentError('Missing MONDAY_API_KEY. Set it in the MCP server environment.');
     }
     return {
@@ -264,7 +272,7 @@ export class MondayClient implements UpstreamClient {
       'Content-Type': 'application/json',
       'User-Agent': USER_AGENT,
       'API-Version': this.apiVersion,
-      [API_KEY_HEADER]: this.apiKey,
+      [API_KEY_HEADER]: authorization,
     };
   }
 
@@ -283,7 +291,7 @@ export class MondayClient implements UpstreamClient {
 
   private async send<T>(document: string, variables: Record<string, unknown>, read: boolean): Promise<T> {
     const url = this.graphqlUrl;
-    const init: RequestInit = { method: 'POST', headers: this.headers(), body: JSON.stringify({ query: document, variables }) };
+    const init: RequestInit = { method: 'POST', headers: await this.headers(), body: JSON.stringify({ query: document, variables }) };
     const result = await this.execute(read, url, init, async response => {
       if (isRedirect(response.status)) {
         await discardBody(response);

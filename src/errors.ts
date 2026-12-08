@@ -320,12 +320,14 @@ export class UpstreamRedirectError extends Error {
  * refused, gives its status and request id.
  */
 export function failureMetadata(error: unknown): FailureMetadata | undefined {
-  if (!(error instanceof MondayHttpError) && !(error instanceof UpstreamRedirectError) && !(error instanceof MondayGraphqlError)) {
+  // The person's access refused at monday.com's token address (src/monday/oauth.ts) has a status too.
+  const access = error instanceof Error && error.name === 'MondayAccessError' ? (error as Error & { status?: unknown; requestId?: string }) : undefined;
+  if (!access && !(error instanceof MondayHttpError) && !(error instanceof UpstreamRedirectError) && !(error instanceof MondayGraphqlError)) {
     return undefined;
   }
-  const status = error.status;
+  const status = (access ?? (error as MondayHttpError)).status;
   if (typeof status !== 'number' || !Number.isInteger(status) || status < 100 || status > 599) return undefined;
-  const requestId = vendorRequestId(error.requestId);
+  const requestId = vendorRequestId((access ?? (error as MondayHttpError)).requestId);
   return requestId === undefined ? { httpStatus: status } : { httpStatus: status, requestId };
 }
 

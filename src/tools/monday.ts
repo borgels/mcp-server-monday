@@ -1,3 +1,4 @@
+import { guardOperationsFor } from '../monday/board-guard.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod/v4';
 import {
@@ -414,7 +415,7 @@ const updateItemRow = z.strictObject({
   values: valuesSchema.optional(),
 });
 
-export const MONDAY_TOOLS: ToolDefinition[] = [
+const TOOLS: ToolDefinition[] = [
   defineTool({
     name: 'monday_search_capabilities',
     title: 'Search monday.com capabilities',
@@ -984,6 +985,16 @@ export const MONDAY_TOOLS: ToolDefinition[] = [
     handler: async (client, input) => updateItems(client, input),
   }),
 ];
+
+/**
+ * The tools, with the requests the board guard sends for a person under the shared key (src/monday/board-guard.ts)
+ * added to each tool's declared requests.
+ */
+export const MONDAY_TOOLS: ToolDefinition[] = TOOLS.map(tool => {
+  const declared = new Set(tool.upstream.map(op => op.operation));
+  const extra = guardOperationsFor([...declared]).filter(op => !declared.has(op));
+  return extra.length === 0 ? tool : { ...tool, upstream: [...tool.upstream, ...extra.map(read)] };
+});
 
 /** The answer of a batch tool, as its handler returns it (src/batch.ts). */
 export function asBatchOutcome(tool: ToolDefinition, data: unknown): BatchOutcome | undefined {

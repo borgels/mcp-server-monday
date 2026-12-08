@@ -32,11 +32,28 @@ const PAGE = 'cursor items';
 /** The fields of a user that say whether the person may work through the token (items.ts, personFromUsers). */
 const USER_CHECK = 'id email status is_guest is_view_only';
 
-/** What a change to one item needs: its board's id and columns, and its people values. */
-const ITEM_CONTEXT = `id board { id columns { id title type settings } }
+
+/** What says whether a person may reach a board with the shared key (board-guard.ts). */
+const BOARD_ACCESS = `id board_kind workspace { id kind } subscribers { id } team_subscribers { id users { id } }`;
+
+/**
+ * What a change to one item needs: its board's id and columns, and its people values. With who may reach the board,
+ * so the board guard needs no request of its own for a change made for a person.
+ */
+const ITEM_CONTEXT = `id board { ${BOARD_ACCESS} columns { id title type settings } }
     column_values { id ... on PeopleValue { persons_and_teams { id kind } } }`;
 
 export const READ_QUERIES = Object.freeze({
+  // The boards' kind and who is on them, and the person, for the board guard (board-guard.ts).
+  guardBoards: `query GuardBoards($ids: [ID!], $emails: [String!]) {
+  boards(ids: $ids, limit: 100) { ${BOARD_ACCESS} }
+  users(emails: $emails, limit: 5) { ${USER_CHECK} }
+}`,
+  // The board of each item, the same way.
+  guardItems: `query GuardItems($ids: [ID!], $emails: [String!]) {
+  items(ids: $ids, limit: 100) { id board { ${BOARD_ACCESS} } }
+  users(emails: $emails, limit: 5) { ${USER_CHECK} }
+}`,
   me: `query Me {
   me { id name email account { id name slug } }
 }`,
@@ -44,7 +61,7 @@ export const READ_QUERIES = Object.freeze({
   users(emails: $emails, limit: 5) { ${USER_CHECK} }
 }`,
   updateAuthor: `query UpdateAuthor($ids: [ID!]) {
-  updates(ids: $ids, limit: 1) { id creator_id }
+  updates(ids: $ids, limit: 1) { id creator_id item_id }
 }`,
   workspaces: `query Workspaces($limit: Int!, $page: Int!) {
   workspaces(limit: $limit, page: $page, state: active) { id name kind description }

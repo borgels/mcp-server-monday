@@ -1,7 +1,10 @@
 import { z } from 'zod/v4';
 import { UNTRUSTED_CONTENT_NOTE } from './monday/annotations.js';
 import { DEFAULT_API_VERSION, DEFAULT_BASE_URL, MondayClient, type MondayClientOptions } from './monday/client.js';
+import { sharedMondayTokenSource } from './monday/oauth.js';
+import { boardGuardedClient } from './monday/board-guard.js';
 import {
+  currentActAs,
   isToolDisabled,
   resolveInstancePolicy,
   runInCallScope,
@@ -49,6 +52,16 @@ import {
  */
 
 export type { AuditSink, InstancePolicy } from './monday/policy.js';
+export {
+  exchangeMondayCode,
+  forgetSharedMondayTokenSources,
+  MONDAY_AUTHORIZE_URL,
+  MONDAY_OAUTH_SCOPES,
+  MONDAY_TOKEN_URL,
+  MondayAccessError,
+  mondayAuthorizeUrl,
+  type MondayTokens,
+} from './monday/oauth.js';
 export { ACT_AS_REFUSALS, ACT_AS_TEXTS } from './act-as.js';
 export { MAX_BATCH_ITEMS } from './batch.js';
 export { FUNCTIONS, FUNCTIONS_VERSION, functionLabelProblems, isFunctionId } from './functions.js';
@@ -157,9 +170,30 @@ export interface GatewayToolCatalogEntry {
   readonly broad: boolean;
 }
 
-export interface MondayGatewayOptions extends Omit<MondayClientOptions, 'apiKey' | 'baseUrl' | 'credentialEnv'> {
-  /** API key of this instance. Required; never read from the environment. */
-  apiKey: string;
+/**
+ * A person's own access through the host's app at monday.com (src/monday/oauth.ts): calls are made as the person.
+ * monday.com renews the refresh token on every renewal; the new one goes to `onRefreshToken`, which must keep it before
+ * it returns. Without `onRefreshToken`, or when it fails, the instance sends nothing more.
+ */
+export interface MondayGatewayOAuth {
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+  onRefreshToken: (refreshToken: string) => void | Promise<void>;
+  /** An access token the host kept (from `onAccessToken`), used while it has more than five minutes left. */
+  accessToken?: { token: string; expiresAt: number };
+  /** Takes each renewed access token, for a host with more than one process to share it. */
+  onAccessToken?: (accessToken: string, expiresAt: number) => void | Promise<void>;
+}
+
+export interface MondayGatewayOptions extends Omit<MondayClientOptions, 'apiKey' | 'baseUrl' | 'credentialEnv' | 'tokenSource'> {
+  /**
+   * API key of this instance (a personal API token: calls run as its user). Give it or `oauth`, not both; never read
+   * from the environment.
+   */
+  apiKey?: string;
+  /** A person's own access instead of `apiKey`: every call runs as the person (see MondayGatewayOAuth). */
+  oauth?: MondayGatewayOAuth;
   /**
    * API address of this instance. Optional: the documented https://api.monday.com is the default, and only that host
    * is accepted unless allowCustomBaseUrl is set. Never read from the environment.
@@ -259,73 +293,118 @@ export interface GatewayServerInfo {
 
 export const mondayServerInfo: GatewayServerInfo = Object.freeze({ functionsVersion: FUNCTIONS_VERSION, vendorApi: DEFAULT_API_VERSION });
 
-function requiredCredential(options: MondayGatewayOptions, name: 'apiKey'): string {
-  const value: unknown = (options as Partial<MondayGatewayOptions> | undefined)?.[name];
+function admitted(value: unknown, name: string): string {
   if (typeof value !== 'string' || value.trim() === '') {
     throw new ConfigError(
       `createMondayGateway requires options.${name}. Embedded instances do not read credentials from the environment.`,
     );
   }
   // Key admission (src/key-admission.ts): printable ASCII of 16 characters or more, sharing no piece with any text of
-  // ours. Checked before anything is built from the key; the refusal is a fixed text that holds no piece of it.
-  if (name === 'apiKey' && !admitsKey(value.trim())) {
-    throw new ConfigError(keyRefusedText(value.trim()));
-  }
+  // ours. Checked before anything is built from the secret; the refusal is a fixed text that holds no piece of it.
+  if (!admitsKey(value.trim())) throw new ConfigError(keyRefusedText(value.trim()));
   return value.trim();
 }
 
+/** The instance's secrets, admitted: the API key, or the app's secret and the person's refresh token. */
+function requiredCredentials(options: MondayGatewayOptions): { apiKey?: string; oauth?: MondayGatewayOAuth; secrets: string[] } {
+  const given = options as Partial<MondayGatewayOptions> | undefined;
+  if (given?.oauth !== undefined && given.apiKey !== undefined) {
+    throw new ConfigError('createMondayGateway takes options.apiKey or options.oauth, not both.');
+  }
+  if (given?.oauth === undefined) {
+    const apiKey = admitted(given?.apiKey, 'apiKey');
+    return { apiKey, secrets: [apiKey] };
+  }
+  const oauth = given.oauth as Partial<MondayGatewayOAuth> | null;
+  if (!oauth || typeof oauth !== 'object') throw new ConfigError('createMondayGateway: options.oauth must be an object.');
+  const clientSecret = admitted(oauth.clientSecret, 'oauth.clientSecret');
+  const refreshToken = admitted(oauth.refreshToken, 'oauth.refreshToken');
+  if (typeof oauth.clientId !== 'string' || !/^[\x21-\x7e]{1,200}$/.test(oauth.clientId.trim())) {
+    throw new ConfigError('createMondayGateway requires options.oauth.clientId.');
+  }
+  if (typeof oauth.onRefreshToken !== 'function') {
+    throw new ConfigError('createMondayGateway requires options.oauth.onRefreshToken: monday.com renews the refresh token on every renewal.');
+  }
+  let accessToken: { token: string; expiresAt: number } | undefined;
+  if (oauth.accessToken !== undefined) {
+    const kept = oauth.accessToken as Partial<{ token: string; expiresAt: number }> | null;
+    if (!kept || typeof kept.expiresAt !== 'number' || !Number.isFinite(kept.expiresAt)) {
+      throw new ConfigError('createMondayGateway: options.oauth.accessToken must have token and expiresAt.');
+    }
+    accessToken = { token: admitted(kept.token, 'oauth.accessToken.token'), expiresAt: kept.expiresAt };
+  }
+  if (oauth.onAccessToken !== undefined && typeof oauth.onAccessToken !== 'function') {
+    throw new ConfigError('createMondayGateway: options.oauth.onAccessToken must be a function.');
+  }
+  return {
+    oauth: {
+      clientId: oauth.clientId.trim(),
+      clientSecret,
+      refreshToken,
+      onRefreshToken: oauth.onRefreshToken,
+      ...(accessToken ? { accessToken } : {}),
+      ...(oauth.onAccessToken ? { onAccessToken: oauth.onAccessToken } : {}),
+    },
+    secrets: accessToken ? [clientSecret, refreshToken, accessToken.token] : [clientSecret, refreshToken],
+  };
+}
+
 /**
- * Create one gateway instance. `apiKey` is required and is the only
- * credential the instance uses; a missing value fails here.
+ * Create one gateway instance. `apiKey` or `oauth` is required and is the only credential the instance uses; a
+ * missing value fails here.
  */
 export function createMondayGateway(options: MondayGatewayOptions) {
-  let apiKey: string | undefined;
+  let credentials: ReturnType<typeof requiredCredentials> | undefined;
   let guard: Redactor | undefined;
   // What the host gave, admitted or not: every error is masked against it.
-  const given: unknown = (options as Partial<MondayGatewayOptions> | undefined)?.apiKey;
-  const secrets = typeof given === 'string' ? [given, given.trim()] : [];
+  const raw = options as Partial<MondayGatewayOptions> | undefined;
+  const given: unknown[] = [raw?.apiKey, raw?.oauth?.clientSecret, raw?.oauth?.refreshToken, raw?.oauth?.accessToken?.token];
+  const secrets = given.flatMap(value => (typeof value === 'string' ? [value, value.trim()] : []));
   try {
-    // Admission first, before a redactor is built from the key.
-    apiKey = requiredCredential(options, 'apiKey');
+    // Admission first, before a redactor is built from the secrets.
+    credentials = requiredCredentials(options);
     // Our own fixed texts, the tool list and a construction error are checked by piece (forRecords): none of them
     // holds text from a caller or from the system.
-    guard = new SecretRedactor().addSecret(apiKey).forRecords;
-    // The fixed outputs of the sink check (src/fallbacks.ts) must hold no piece of the key.
+    const redactor = new SecretRedactor();
+    for (const secret of credentials.secrets) redactor.addSecret(secret);
+    guard = redactor.forRecords;
+    // The fixed outputs of the sink check (src/fallbacks.ts) must hold no piece of a secret.
     if (leaksSecret(fixedOutputs(), guard)) {
-      throw new ConfigError(keyRefusedText(apiKey));
+      throw new ConfigError(keyRefusedText(credentials.secrets[0] ?? ''));
     }
-    const gateway = buildGateway(options, apiKey);
-    // The tool list leaves the gateway as it is: a key that shares a piece with it is refused.
+    const gateway = buildGateway(options, credentials);
+    // The tool list leaves the gateway as it is: a secret that shares a piece with it is refused.
     if (leaksSecret(gateway.tools, guard)) {
-      throw new ConfigError(keyRefusedText(apiKey));
+      throw new ConfigError(keyRefusedText(credentials.secrets[0] ?? ''));
     }
     return gateway;
   } catch (error) {
-    const raw = error instanceof Error ? error.message : String(error);
-    let message = raw;
-    if (guard && apiKey !== undefined) {
-      // Redacted, then checked whole as the very last step: a message that still holds a piece of the key becomes
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    let message = rawMessage;
+    const first = credentials?.secrets[0];
+    if (guard && first !== undefined) {
+      // Redacted, then checked whole as the very last step: a message that still holds a piece of a secret becomes
       // the fixed refusal.
-      message = guard.redact(raw);
-      if (leaksSecret(message, guard)) message = keyRefusedText(apiKey);
+      message = guard.redact(rawMessage);
+      if (leaksSecret(message, guard)) message = keyRefusedText(first);
     }
     // A fresh error in final form (src/key-admission.ts, sealedError): no cause, a stack without frames, and name,
-    // message and stack masked against the key. Then the sink check on the finished object.
+    // message and stack masked against the secrets. Then the sink check on the finished object.
     const final = sealedError(error instanceof ConfigError ? new ConfigError(message) : new Error(message), ...secrets);
-    if (guard && apiKey !== undefined && leaksSecret(final, guard)) {
-      throw sealedError(new ConfigError(keyRefusedText(apiKey)), ...secrets);
+    if (guard && first !== undefined && leaksSecret(final, guard)) {
+      throw sealedError(new ConfigError(keyRefusedText(first)), ...secrets);
     }
     throw final;
   }
 }
 
-function buildGateway(options: MondayGatewayOptions, apiKey: string) {
+function buildGateway(options: MondayGatewayOptions, credentials: { apiKey?: string; oauth?: MondayGatewayOAuth; secrets: string[] }) {
   const given = (options as Partial<MondayGatewayOptions>).baseUrl;
   if (given !== undefined && (typeof given !== 'string' || given.trim() === '')) {
     throw new ConfigError('createMondayGateway: options.baseUrl must be a non-empty string when given.');
   }
   const baseUrl = given?.trim() ?? DEFAULT_BASE_URL;
-  const { policy: hostPolicy, ...clientOptions } = options;
+  const { policy: hostPolicy, apiKey: _apiKey, oauth: _oauth, ...clientOptions } = options;
   const policy =
     hostPolicy === undefined ? undefined : resolveInstancePolicy(hostPolicy, MONDAY_TOOLS.map(tool => tool.name));
   if (policy === undefined) {
@@ -333,15 +412,49 @@ function buildGateway(options: MondayGatewayOptions, apiKey: string) {
     // validates against the environment, never against that instance's policy.
     runInCallScope({}, () => validateStartupConfig());
   }
+  const { oauth } = credentials;
+  // Set below, once the client (and its redactor) exists: each renewed token is redacted before it is used.
+  let addSecret: (value: string) => void = () => undefined;
+  // One source per person in the process (sharedMondayTokenSource): a gateway is made per call, and two renewals with
+  // the same refresh token would leave one of them with a token monday.com has stopped.
+  const shared = oauth
+    ? sharedMondayTokenSource({
+        ...oauth,
+        ...(clientOptions.fetchImpl ? { fetchImpl: clientOptions.fetchImpl } : {}),
+        ...(clientOptions.timeoutMs !== undefined ? { timeoutMs: clientOptions.timeoutMs } : {}),
+        ...(clientOptions.now ? { now: clientOptions.now } : {}),
+        onTokens: (access, refresh) => {
+          addSecret(access);
+          addSecret(refresh);
+        },
+      })
+    : undefined;
+  // Each token this instance sends is in its redactor before it is used.
+  const tokenSource = shared
+    ? {
+        accessToken: async () => {
+          const token = await shared.accessToken();
+          for (const secret of shared.secrets()) addSecret(secret);
+          addSecret(token);
+          return token;
+        },
+      }
+    : undefined;
   const client = new MondayClient({
     ...clientOptions,
-    apiKey,
+    ...(tokenSource ? { tokenSource } : { apiKey: credentials.apiKey }),
     baseUrl,
     credentialEnv: {},
     // Under a host's policy nothing is read from the environment, this switch included.
     ...(policy ? { allowCustomBaseUrl: clientOptions.allowCustomBaseUrl ?? false } : {}),
   });
   const redactor: SecretRedactor = client.redactor;
+  for (const secret of credentials.secrets) redactor.addSecret(secret);
+  addSecret = value => {
+    redactor.addSecret(value);
+  };
+  // With the person's own access every call already runs as the person: a host's actAs is checked, then not used.
+  const ownAccess = oauth !== undefined;
   // Every call in a scope of its own, with or without a host policy: a call made from inside another
   // instance's call (its audit sink or its fetch) never runs under that instance's policy, sink or redactor.
   const underPolicy = <T>(work: () => T, actAs?: Readonly<ActAs>): T =>
@@ -366,6 +479,7 @@ function buildGateway(options: MondayGatewayOptions, apiKey: string) {
       } catch {
         invalid = true;
       }
+      if (ownAccess) actAs = undefined;
       return underPolicy(() =>
         (invalid ? Promise.resolve(actAsRefused('invalid')) : runCall(toolName, input, context)).then(
           // A second pass covers what the first one inserted (the depth placeholder). Then the sink check, as the very
@@ -408,7 +522,10 @@ function buildGateway(options: MondayGatewayOptions, apiKey: string) {
         return errorResult(redactor.redact(reason));
       }
 
-      const data = await executeTool(tool, client, parsed.data as Record<string, unknown>, context ?? undefined);
+      // With the shared key and a person, every board the call reaches is checked against the person first.
+      const person = currentActAs();
+      const reach = person ? Object.assign(boardGuardedClient(client, person), { redactor: client.redactor }) : client;
+      const data = await executeTool(tool, reach, parsed.data as Record<string, unknown>, context ?? undefined);
       const batch = asBatchOutcome(tool, data);
       const summary = batch ? batchSummary(batch) : tool.summary;
       const text = tool.returnsUpstreamContent ? `${summary} ${UNTRUSTED_CONTENT_NOTE}` : summary;

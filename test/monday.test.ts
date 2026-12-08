@@ -21,6 +21,7 @@ import {
   stubFetch,
   texts,
   vars,
+  guardAnswer,
 } from './helpers.js';
 
 const originalEnv = { ...process.env };
@@ -276,6 +277,8 @@ describe('my_items', () => {
     fetchImpl.mockImplementation(async (_input, init) => {
       const op = opName(init);
       const v = vars(init);
+      const guard = guardAnswer(init);
+      if (guard) return new Response(JSON.stringify({ data: guard }), { status: 200, headers: { 'content-type': 'application/json' } });
       const body =
         op === 'MyItemsPage' && (v.ids as string[])[0] === '1002'
           ? { data: itemsPageData([subitem]) }
@@ -305,7 +308,8 @@ describe('my_items', () => {
       { operator: 'or', rules: [{ column_id: 'person', compare_value: ['person-41'], operator: 'any_of' }] },
       { operator: 'or', rules: [{ column_id: 'owner', compare_value: ['person-41'], operator: 'any_of' }] },
     ]);
-    expect(fetchImpl.mock.calls.map(([, init]) => opName(init))).toEqual(['UserByEmail', 'Board', 'BoardColumns', 'MyItemsPage', 'MyItemsPage']);
+    // With the shared key and a person, the board guard reads the main board and the subitem board once each.
+    expect(fetchImpl.mock.calls.map(([, init]) => opName(init))).toEqual(['UserByEmail', 'GuardBoards', 'Board', 'GuardBoards', 'BoardColumns', 'MyItemsPage', 'MyItemsPage']);
   });
 
   it('refuses a person who is not an active user of the account', async () => {
@@ -337,7 +341,7 @@ describe('the person', () => {
   it("edits only the person's own update with a person, and asks monday.com nothing extra without one", async () => {
     const routes = (creator: string) => ({
       ...user({ is_guest: false, is_view_only: false }),
-      UpdateAuthor: { body: { updates: [{ id: '3002', creator_id: creator }] } },
+      UpdateAuthor: { body: { updates: [{ id: '3002', creator_id: creator, item_id: '2001' }] } },
       EditUpdate: { body: { edit_update: { id: '3002' } } },
     });
     const asPerson = { actAs: { email: 'mette@example-co.test' } };
