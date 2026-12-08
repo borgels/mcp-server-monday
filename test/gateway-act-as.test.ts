@@ -3,17 +3,17 @@
 // email is never written to the audit or put in a result.
 import { describe, expect, it, vi } from 'vitest';
 import { ActAsRefusedError, normaliseActAs } from '../src/act-as.js';
-import { currentActAs } from '../src/example/policy.js';
-import { createExampleGateway } from '../src/gateway.js';
-import { BASE } from './helpers.js';
+import { currentActAs } from '../src/monday/policy.js';
+import { createMondayGateway } from '../src/gateway.js';
+import { columnsData, itemData, opName, vars } from './helpers.js';
 
 const KEY = 'Zq7pX2vK9mWb4TnR8yLc3HdJ6fGs1QeU';
-const EMAIL = 'Mette.Hansen@Demobyg.example';
+const EMAIL = 'Mette.Hansen@Demobyg.test';
 
 /** What create_item's handler throws instead of calling the API, as a server's handler does when it finds no user. */
 const handler = vi.hoisted(() => ({ refuse: undefined as Error | undefined }));
-vi.mock('../src/example/items.js', async original => {
-  const actual = await original<typeof import('../src/example/items.js')>();
+vi.mock('../src/monday/items.js', async original => {
+  const actual = await original<typeof import('../src/monday/items.js')>();
   return {
     ...actual,
     createItem: (...args: Parameters<typeof actual.createItem>) => {
@@ -26,23 +26,52 @@ vi.mock('../src/example/items.js', async original => {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-/** A gateway whose upstream records the person in scope at each request, and can refuse as a server would. */
+/** The monday.com users the stand-in knows, by email (lowercase). */
+const USERS: Record<string, string> = {
+  [EMAIL.toLowerCase()]: '41',
+  'a@demobyg.test': '42',
+  'b@demobyg.test': '43',
+};
+
+/**
+ * A gateway whose upstream records the person in scope at each write, answers a user lookup from USERS, and can
+ * refuse as a server would.
+ */
 function gateway(refuse?: ActAsRefusedError) {
   handler.refuse = refuse;
   const seen: Array<string | undefined> = [];
+  const sent: Array<{ op?: string; variables: Record<string, unknown> }> = [];
   const records: Array<Record<string, unknown>> = [];
-  const fetchImpl: typeof fetch = async () => {
-    seen.push(currentActAs()?.email);
-    return json({ id: 'i1', name: 'n' });
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    const op = opName(init);
+    const variables = vars(init);
+    sent.push({ op, variables });
+    switch (op) {
+      case 'UserByEmail': {
+        const email = String((variables.emails as string[])[0]);
+        const id = USERS[email];
+        return json({ data: { users: id ? [{ id, email, status: 'ACTIVE' }] : [] } });
+      }
+      case 'Me':
+        return json({ data: { me: { id: '11', name: 'Token Owner', email: 'owner@demobyg.test', account: { id: '1', name: 'x', slug: 'x' } } } });
+      case 'BoardColumns':
+        return json({ data: columnsData() });
+      case 'CreateItem':
+        seen.push(currentActAs()?.email);
+        return json({ data: { create_item: itemData('2002', 'n') } });
+      case 'Item':
+        return json({ data: { items: [{ ...itemData('2001', 'n'), parent_item: null, subitems: [], updates: [] }] } });
+      default:
+        return json({ errors: [{ message: 'unexpected' }] }, 404);
+    }
   };
-  const gw = createExampleGateway({
+  const gw = createMondayGateway({
     apiKey: KEY,
-    baseUrl: BASE,
     fetchImpl,
     maxAttempts: 1,
     policy: { enableWrites: true, audit: record => void records.push({ ...record }) },
   });
-  return { gw, seen, records };
+  return { gw, seen, sent, records };
 }
 
 describe('normaliseActAs', () => {
@@ -53,7 +82,7 @@ describe('normaliseActAs', () => {
   });
 
   it('refuses anything that is not one', () => {
-    for (const value of [{ email: 'a..b@example.test' }, { email: '.a@example.test' }, { email: 'a.@example.test' }, { email: `${'a'.repeat(65)}@example.test` }, null, 'x@y.dk', { email: 'no-at-sign' }, { email: 'a\u0000b@example.test' }, { email: 'a b@example.test' }, { email: EMAIL, name: null }, { email: 'a@b' }, { email: 7 }, { email: EMAIL, name: '' }, { email: EMAIL, name: 'a\nb' }, [EMAIL]]) {
+    for (const value of [{ email: 'a..b@monday.test' }, { email: '.a@monday.test' }, { email: 'a.@monday.test' }, { email: `${'a'.repeat(65)}@monday.test` }, null, 'x@y.dk', { email: 'no-at-sign' }, { email: 'a\u0000b@monday.test' }, { email: 'a b@monday.test' }, { email: EMAIL, name: null }, { email: 'a@b' }, { email: 7 }, { email: EMAIL, name: '' }, { email: EMAIL, name: 'a\nb' }, [EMAIL]]) {
       expect(() => normaliseActAs(value), JSON.stringify(value)).toThrow(ActAsRefusedError);
     }
   });
@@ -62,25 +91,49 @@ describe('normaliseActAs', () => {
 describe('a gateway call with actAs', () => {
   it('gives the handler the person through the call scope, and only for that call', async () => {
     const { gw, seen } = gateway();
-    expect((await gw.callTool('create_item', { name: 'n' }, { caller: 'p1', actAs: { email: EMAIL } })).isError).toBeUndefined();
-    expect((await gw.callTool('create_item', { name: 'n' }, { caller: 'p1' })).isError).toBeUndefined();
+    expect((await gw.callTool('create_item', { boardId: '1001', name: 'n' }, { caller: 'p1', actAs: { email: EMAIL } })).isError).toBeUndefined();
+    expect((await gw.callTool('create_item', { boardId: '1001', name: 'n' }, { caller: 'p1' })).isError).toBeUndefined();
     expect(seen).toEqual([EMAIL.toLowerCase(), undefined]);
   });
 
   it('answers a refusal from the handler with actAsRefused and a fixed text, never the email', async () => {
     for (const refusal of ['no_user', 'not_permitted'] as const) {
       const { gw } = gateway(new ActAsRefusedError(refusal));
-      const result = await gw.callTool('create_item', { name: 'n' }, { caller: 'p1', actAs: { email: EMAIL } });
+      const result = await gw.callTool('create_item', { boardId: '1001', name: 'n' }, { caller: 'p1', actAs: { email: EMAIL } });
       expect(result.isError).toBe(true);
       expect(result.actAsRefused).toBe(refusal);
       expect(JSON.stringify(result).toLowerCase()).not.toContain(EMAIL.toLowerCase());
     }
   });
 
+  it('makes the change only when the person has an active monday.com user, and "me" is that user', async () => {
+    const { gw, sent } = gateway();
+    const ok = await gw.callTool(
+      'create_item',
+      { boardId: '1001', name: 'n', values: { Owner: ['me'] } },
+      { actAs: { email: EMAIL } },
+    );
+    expect(ok.isError).toBeUndefined();
+    const create = sent.find(entry => entry.op === 'CreateItem')!;
+    expect(JSON.parse(String(create.variables.values))).toEqual({ person: { personsAndTeams: [{ id: 41, kind: 'person' }] } });
+
+    const { gw: other, sent: otherSent } = gateway();
+    const refused = await other.callTool('create_item', { boardId: '1001', name: 'n' }, { actAs: { email: 'nobody@demobyg.test' } });
+    expect(refused).toMatchObject({ isError: true, actAsRefused: 'no_user' });
+    expect(otherSent.some(entry => entry.op === 'CreateItem')).toBe(false);
+  });
+
+  it('without a person, "me" is the user of the token', async () => {
+    const { gw, sent } = gateway();
+    await gw.callTool('create_item', { boardId: '1001', name: 'n', values: { Owner: 'me' } });
+    const create = sent.find(entry => entry.op === 'CreateItem')!;
+    expect(JSON.parse(String(create.variables.values))).toEqual({ person: { personsAndTeams: [{ id: 11, kind: 'person' }] } });
+  });
+
   it('refuses a malformed person before anything is sent, null included', async () => {
-    for (const actAs of [{ email: 'not an email' }, null, { email: 'a\u0000b@example.test' }]) {
+    for (const actAs of [{ email: 'not an email' }, null, { email: 'a\u0000b@monday.test' }]) {
       const { gw, seen } = gateway();
-      const result = await gw.callTool('create_item', { name: 'n' }, { caller: 'p1', actAs: actAs as never });
+      const result = await gw.callTool('create_item', { boardId: '1001', name: 'n' }, { caller: 'p1', actAs: actAs as never });
       expect(result, JSON.stringify(actAs)).toMatchObject({ isError: true, actAsRefused: 'invalid' });
       expect(seen).toEqual([]);
     }
@@ -89,24 +142,24 @@ describe('a gateway call with actAs', () => {
   it('keeps the person of each call to that call when calls run at the same time', async () => {
     const { gw, seen } = gateway();
     await Promise.all([
-      gw.callTool('create_item', { name: 'a' }, { actAs: { email: 'a@demobyg.example' } }),
-      gw.callTool('create_item', { name: 'b' }, { actAs: { email: 'b@demobyg.example' } }),
-      gw.callTool('create_item', { name: 'c' }),
+      gw.callTool('create_item', { boardId: '1001', name: 'a' }, { actAs: { email: 'a@demobyg.test' } }),
+      gw.callTool('create_item', { boardId: '1001', name: 'b' }, { actAs: { email: 'b@demobyg.test' } }),
+      gw.callTool('create_item', { boardId: '1001', name: 'c' }),
     ]);
-    expect([...seen].sort()).toEqual(['a@demobyg.example', 'b@demobyg.example', undefined].sort());
+    expect([...seen].sort()).toEqual(['a@demobyg.test', 'b@demobyg.test', undefined].sort());
   });
 
   it('never writes the email to the audit', async () => {
     const { gw, records } = gateway();
-    await gw.callTool('get_item', { itemId: 'i1' }, { caller: 'p1', actAs: { email: EMAIL } });
-    await gw.callTool('create_item', { name: 'n' }, { caller: 'p1', actAs: { email: EMAIL } });
+    await gw.callTool('get_item', { itemId: '2001' }, { caller: 'p1', actAs: { email: EMAIL } });
+    await gw.callTool('create_item', { boardId: '1001', name: 'n' }, { caller: 'p1', actAs: { email: EMAIL } });
     expect(records.length).toBeGreaterThan(0);
     expect(JSON.stringify(records).toLowerCase()).not.toContain(EMAIL.toLowerCase());
   });
 
   it('keeps actAsRefused only on an error result', async () => {
     const { gw } = gateway();
-    const result = await gw.callTool('get_item', { itemId: 'i1' }, { actAs: { email: EMAIL } });
+    const result = await gw.callTool('get_item', { itemId: '2001' }, { actAs: { email: EMAIL } });
     expect(result.isError).toBeUndefined();
     expect('actAsRefused' in result).toBe(false);
   });
@@ -118,8 +171,8 @@ describe('the refusal of a malformed person', () => {
     // shares nothing: the refusal is our own text, and it reads the same for both.
     const results = [];
     for (const apiKey of ['Zq7pactAsRK9mWb4TnR8yLc3Hd', 'Zq7pX2vK9mWb4TnR8yLc3HdJ6f']) {
-      const gw = createExampleGateway({ apiKey, baseUrl: BASE, fetchImpl: async () => json({}), maxAttempts: 1, policy: { enableWrites: true } });
-      const result = await gw.callTool('create_item', { name: 'n' }, { actAs: null as never });
+      const gw = createMondayGateway({ apiKey, fetchImpl: async () => json({}), maxAttempts: 1, policy: { enableWrites: true } });
+      const result = await gw.callTool('create_item', { boardId: '1001', name: 'n' }, { actAs: null as never });
       expect(result.isError).toBe(true);
       expect(result.actAsRefused).toBe('invalid');
       expect(JSON.stringify(result)).not.toContain(apiKey);
@@ -129,6 +182,6 @@ describe('the refusal of a malformed person', () => {
   });
 
   it('keeps dotted addresses that are valid', () => {
-    expect(normaliseActAs({ email: 'mette.k.hansen@demobyg.example' })).toEqual({ email: 'mette.k.hansen@demobyg.example' });
+    expect(normaliseActAs({ email: 'mette.k.hansen@demobyg.test' })).toEqual({ email: 'mette.k.hansen@demobyg.test' });
   });
 });

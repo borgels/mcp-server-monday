@@ -4,18 +4,19 @@ import { join } from 'node:path';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { API_KEY_HEADER, ExampleClient } from '../src/example/client.js';
-import { createExampleGateway, exampleGatewayTools, exampleToolCatalog, type GatewayJsonObject } from '../src/gateway.js';
-import { EXAMPLE_TOOLS } from '../src/tools/example.js';
-import { BASE, auditLines, connect, stubFetch, texts } from './helpers.js';
+import { API_KEY_HEADER, MondayClient } from '../src/monday/client.js';
+import { createMondayGateway, mondayGatewayTools, mondayToolCatalog, type GatewayJsonObject } from '../src/gateway.js';
+import { MUTATIONS, READ_QUERIES } from '../src/monday/documents.js';
+import { MONDAY_TOOLS } from '../src/tools/monday.js';
+import { auditLines, connect, opName, STANDARD_ROUTES, stubFetch, TEST_TOKEN, texts, UNIVERSAL_ROUTES } from './helpers.js';
 
 const originalEnv = { ...process.env };
 let dir: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'example-mcp-'));
+  dir = mkdtempSync(join(tmpdir(), 'monday-mcp-'));
   for (const name of Object.keys(process.env)) {
-    if (name.startsWith('EXAMPLE_')) {
+    if (name.startsWith('MONDAY_')) {
       delete process.env[name];
     }
   }
@@ -46,19 +47,21 @@ function headersOf(init?: RequestInit): Record<string, string> {
 }
 
 describe('explicit gateway credentials', () => {
-  it('requires apiKey and baseUrl and ignores the environment', () => {
-    process.env.EXAMPLE_API_KEY = ENV_KEY;
-    process.env.EXAMPLE_BASE_URL = BASE;
+  it('requires apiKey, takes the documented address by default, and ignores the environment', () => {
+    process.env.MONDAY_API_KEY = ENV_KEY;
+    process.env.MONDAY_BASE_URL = 'https://api.other.test';
 
-    expect(() => createExampleGateway({ baseUrl: BASE } as never)).toThrow(/requires options\.apiKey/);
-    expect(() => createExampleGateway({ apiKey: KEY_A } as never)).toThrow(/requires options\.baseUrl/);
-    expect(() => createExampleGateway({ apiKey: '  ', baseUrl: BASE })).toThrow(/requires options\.apiKey/);
-    expect(() => createExampleGateway(undefined as never)).toThrow(/requires options\.apiKey/);
+    expect(() => createMondayGateway({} as never)).toThrow(/requires options\.apiKey/);
+    expect(() => createMondayGateway({ apiKey: '  ' })).toThrow(/requires options\.apiKey/);
+    expect(() => createMondayGateway(undefined as never)).toThrow(/requires options\.apiKey/);
+    expect(() => createMondayGateway({ apiKey: KEY_A })).not.toThrow();
+    expect(() => createMondayGateway({ apiKey: KEY_A, baseUrl: ' ' })).toThrow(/baseUrl/);
+    expect(() => createMondayGateway({ apiKey: KEY_A, baseUrl: 'https://api.other.test' })).toThrow(/MONDAY_ALLOW_CUSTOM_BASE_URL|another host/);
   });
 
   it('never reads credential variables from process.env, even when they are set', async () => {
     const reads = new Set<string>();
-    const env = { ...process.env, EXAMPLE_API_KEY: ENV_KEY, EXAMPLE_BASE_URL: BASE };
+    const env = { ...process.env, MONDAY_API_KEY: ENV_KEY, MONDAY_BASE_URL: 'https://api.other.test' };
     process.env = new Proxy(env, {
       get(target, property, receiver) {
         if (typeof property === 'string') {
@@ -68,42 +71,41 @@ describe('explicit gateway credentials', () => {
       },
     });
 
-    expect(() => createExampleGateway({ baseUrl: BASE } as never)).toThrow(/requires options\.apiKey/);
+    expect(() => createMondayGateway({} as never)).toThrow(/requires options\.apiKey/);
 
-    const fetchImpl = stubFetch({ [`GET ${BASE}/items/i1`]: { body: { id: 'i1' } } });
-    const gw = createExampleGateway({ apiKey: KEY_A, baseUrl: BASE, fetchImpl: fetchImpl as unknown as typeof fetch });
-    const result = await gw.callTool('get_item', { itemId: 'i1' });
+    const fetchImpl = stubFetch(STANDARD_ROUTES);
+    const gw = createMondayGateway({ apiKey: KEY_A, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const result = await gw.callTool('get_item', { itemId: '2001' });
     expect(result.isError).toBeUndefined();
     expect(headersOf(fetchImpl.mock.calls[0]?.[1])[API_KEY_HEADER]).toBe(KEY_A);
 
-    expect(reads.has('EXAMPLE_API_KEY')).toBe(false);
-    expect(reads.has('EXAMPLE_BASE_URL')).toBe(false);
+    expect(reads.has('MONDAY_API_KEY')).toBe(false);
+    expect(reads.has('MONDAY_BASE_URL')).toBe(false);
   });
 
   it('still reads credentials from the environment in the standalone client', async () => {
-    process.env.EXAMPLE_API_KEY = ENV_KEY;
-    process.env.EXAMPLE_BASE_URL = BASE;
-    const fetchImpl = vi.fn(async () => Response.json({})) as unknown as typeof fetch & ReturnType<typeof vi.fn>;
-    await new ExampleClient({ fetchImpl }).get('/items/1');
+    process.env.MONDAY_API_KEY = ENV_KEY;
+    const fetchImpl = vi.fn(async () => Response.json({ data: { me: { id: '1' } } })) as unknown as typeof fetch & ReturnType<typeof vi.fn>;
+    await new MondayClient({ fetchImpl }).query('me');
     expect(headersOf(fetchImpl.mock.calls[0]?.[1] as RequestInit)[API_KEY_HEADER]).toBe(ENV_KEY);
   });
 });
 
 describe('per-instance redaction', () => {
   it('redacts each instance’s own key in its tool results', async () => {
-    const a = createExampleGateway({ apiKey: KEY_A, baseUrl: BASE, fetchImpl: echoingFetch(KEY_A) });
-    const b = createExampleGateway({ apiKey: KEY_B, baseUrl: BASE, fetchImpl: echoingFetch(KEY_B) });
+    const a = createMondayGateway({ apiKey: KEY_A, fetchImpl: echoingFetch(KEY_A) });
+    const b = createMondayGateway({ apiKey: KEY_B, fetchImpl: echoingFetch(KEY_B) });
 
-    const resultA = texts(await a.callTool('get_item', { itemId: 'i1' })).join(' ');
-    const resultB = texts(await b.callTool('get_item', { itemId: 'i1' })).join(' ');
+    const resultA = texts(await a.callTool('get_item', { itemId: '2001' })).join(' ');
+    const resultB = texts(await b.callTool('get_item', { itemId: '2001' })).join(' ');
     // The echoing error body is never read into the result; the key is not there in any form.
     expect(resultA).not.toContain(KEY_A);
     expect(resultB).not.toContain(KEY_B);
   });
 
   it('keeps redactors separate: an instance holds only its own secrets', () => {
-    const a = new ExampleClient({ apiKey: KEY_A, baseUrl: BASE, credentialEnv: {} });
-    const b = new ExampleClient({ apiKey: KEY_B, baseUrl: BASE, credentialEnv: {} });
+    const a = new MondayClient({ apiKey: KEY_A, credentialEnv: {} });
+    const b = new MondayClient({ apiKey: KEY_B, credentialEnv: {} });
     expect(a.redactor.hasSecret(KEY_A)).toBe(true);
     expect(a.redactor.hasSecret(KEY_B)).toBe(false);
     expect(b.redactor.hasSecret(KEY_B)).toBe(true);
@@ -114,24 +116,24 @@ describe('per-instance redaction', () => {
 
   it('does not accumulate keys of earlier instances', () => {
     for (let index = 0; index < 200; index += 1) {
-      createExampleGateway({ apiKey: `short-lived-key-${index}`, baseUrl: BASE });
+      createMondayGateway({ apiKey: `short-lived-key-${index}` });
     }
-    const fresh = new ExampleClient({ apiKey: KEY_A, baseUrl: BASE, credentialEnv: {} });
+    const fresh = new MondayClient({ apiKey: KEY_A, credentialEnv: {} });
     expect(fresh.redactor.redact('short-lived-key-7')).toBe('short-lived-key-7');
   });
 
   it('redacts audit records with the key of the instance that ran the call', async () => {
-    process.env.EXAMPLE_AUDIT_LOG = join(dir, 'audit.jsonl');
+    process.env.MONDAY_AUDIT_LOG = join(dir, 'audit.jsonl');
     const failing = (key: string) =>
       vi.fn(async () => {
         throw new TypeError(`connection refused while sending ${key}`);
       }) as unknown as typeof fetch;
-    const a = createExampleGateway({ apiKey: KEY_A, baseUrl: BASE, fetchImpl: failing(KEY_A), maxAttempts: 1 });
-    const b = createExampleGateway({ apiKey: KEY_B, baseUrl: BASE, fetchImpl: failing(KEY_B), maxAttempts: 1 });
-    await a.callTool('get_item', { itemId: 'i1' }, { requestId: 'a' });
-    await b.callTool('get_item', { itemId: 'i1' }, { requestId: 'b' });
+    const a = createMondayGateway({ apiKey: KEY_A, fetchImpl: failing(KEY_A), maxAttempts: 1 });
+    const b = createMondayGateway({ apiKey: KEY_B, fetchImpl: failing(KEY_B), maxAttempts: 1 });
+    await a.callTool('get_item', { itemId: '2001' }, { requestId: 'a' });
+    await b.callTool('get_item', { itemId: '2001' }, { requestId: 'b' });
 
-    const errors = auditLines(process.env.EXAMPLE_AUDIT_LOG).filter(line => line.action === 'error');
+    const errors = auditLines(process.env.MONDAY_AUDIT_LOG).filter(line => line.action === 'error');
     expect(errors.map(line => line.requestId)).toEqual(['a', 'b']);
     const log = JSON.stringify(errors);
     expect(log).not.toContain(KEY_A);
@@ -139,15 +141,15 @@ describe('per-instance redaction', () => {
   });
 
   it('redacts with the server client’s key on the MCP path', async () => {
-    const tool = EXAMPLE_TOOLS.find(t => t.name === 'example_get_item')!;
+    const tool = MONDAY_TOOLS.find(t => t.name === 'monday_get_item')!;
     const original = tool.handler;
     tool.handler = async () => {
-      throw new Error('failed with test-api-key');
+      throw new Error(`failed with ${TEST_TOKEN}`);
     };
     try {
       const { mcpClient } = await connect();
-      const result = await mcpClient.callTool({ name: 'example_get_item', arguments: { itemId: 'i1' } });
-      expect(texts(result).join(' ')).not.toContain('test-api-key');
+      const result = await mcpClient.callTool({ name: 'monday_get_item', arguments: { itemId: '2001' } });
+      expect(texts(result).join(' ')).not.toContain(TEST_TOKEN);
     } finally {
       tool.handler = original;
     }
@@ -156,9 +158,8 @@ describe('per-instance redaction', () => {
   it('lets a dropped instance and its key be garbage collected', async () => {
     setFlagsFromString('--expose-gc');
     const gc = runInNewContext('gc') as () => void;
-    let gateway: ReturnType<typeof createExampleGateway> | undefined = createExampleGateway({
+    let gateway: ReturnType<typeof createMondayGateway> | undefined = createMondayGateway({
       apiKey: fakeKey('collectable'),
-      baseUrl: BASE,
     });
     const ref = new WeakRef(gateway);
     gateway = undefined;
@@ -172,24 +173,57 @@ describe('per-instance redaction', () => {
 
 /** Sample input per tool, used to check each tool's declared upstream requests. */
 const SAMPLE_INPUTS: Record<string, GatewayJsonObject> = {
-  get_item: { itemId: 'i1' },
-  get_invoice: { invoiceId: 'v1' },
-  create_item: { name: 'New item' },
-  create_items: { items: [{ name: 'New item' }] },
-  set_item_prices: { items: [{ itemId: 'i1', price: '149.00' }] },
+  check_connection: {},
+  list_workspaces: {},
+  list_boards: { workspaceId: '501' },
+  get_board: { boardId: '1001' },
+  list_items: { boardId: '1001', assignedTo: ['me'], status: ['Done'], dueFrom: '2026-01-01', dueTo: '2026-12-31' },
+  get_item: { itemId: '2001' },
+  my_items: {},
+  board_summary: { boardId: '1001' },
+  list_updates: { itemId: '2001' },
+  list_users: { name: 'Anna' },
+  list_teams: {},
+  board_activity: { boardId: '1001', from: '2026-12-01', to: '2026-12-08' },
+  create_item: { boardId: '1001', groupId: 'topics', name: 'New item', values: { Status: 'Done', Owner: 'me', Hours: 3 } },
+  update_item: { itemId: '2001', name: 'Renamed', values: { date4: '2026-12-24' } },
+  set_status: { itemId: '2001', label: 'Stuck' },
+  assign_item: { itemId: '2001', userIds: ['me', 12] },
+  move_item_to_group: { itemId: '2001', groupId: 'group_done' },
+  create_subitem: { parentItemId: '2001', name: 'Sub' },
+  add_update: { itemId: '2001', body: 'Done for today', replyTo: '3001' },
+  edit_update: { updateId: '3001', body: 'Edited' },
+  delete_update: { updateId: '3001' },
+  archive_item: { itemId: '2001' },
+  delete_item: { itemId: '2001' },
+  duplicate_item: { itemId: '2001' },
+  create_group: { boardId: '1001', name: 'Week 50' },
+  create_board: { name: 'New board', kind: 'private' },
+  create_column: { boardId: '1001', title: 'Notes', type: 'text' },
+  notify_user: { userId: '12', itemId: '2001', text: 'Please look at this' },
+  create_items: { items: [{ boardId: '1001', name: 'New item', values: { Status: 'Done' } }] },
+  update_items: { items: [{ itemId: '2001', boardId: '1001', values: { Owner: ['me'] } }] },
 };
+
+/** The GraphQL operation name (Me, CreateItem) of each document, by its name in src/monday/documents.ts. */
+const OPERATION_OF: Record<string, string> = Object.fromEntries(
+  Object.entries({ ...READ_QUERIES, ...MUTATIONS }).map(([name, document]) => [name, /^(?:query|mutation) (\w+)/.exec(document)![1]!]),
+);
 
 describe('tool catalog', () => {
   it('lists every registered tool, matching the gateway definitions', async () => {
-    expect(exampleToolCatalog.map(entry => entry.name)).toEqual(exampleGatewayTools.map(tool => tool.name));
-    for (const entry of exampleToolCatalog) {
+    expect(mondayToolCatalog.map(entry => entry.name)).toEqual(mondayGatewayTools.map(tool => tool.name));
+    for (const entry of mondayToolCatalog) {
       const { upstream, broad, ...definition } = entry;
       expect(typeof broad).toBe('boolean');
       if (broad) expect(entry.riskLevel).toBe('read');
-      expect(definition).toEqual(exampleGatewayTools.find(tool => tool.name === entry.name));
+      expect(definition).toEqual(mondayGatewayTools.find(tool => tool.name === entry.name));
       expect(upstream.length).toBeGreaterThan(0);
       for (const operation of upstream) {
-        expect(operation.access === 'read' ? operation.method === 'GET' : true).toBe(true);
+        expect(operation.method).toBe('POST');
+        expect(operation.path).toBe('/v2');
+        expect(OPERATION_OF[operation.operation], operation.operation).toBeDefined();
+        expect(operation.access).toBe(operation.operation in MUTATIONS ? 'write' : 'read');
         if (entry.riskLevel === 'read') {
           expect(operation.access).toBe('read');
         }
@@ -199,10 +233,10 @@ describe('tool catalog', () => {
     const { mcpClient } = await connect();
     const { tools } = await mcpClient.listTools();
     expect(tools.map(tool => tool.name).sort()).toEqual(
-      exampleToolCatalog.map(entry => `example_${entry.name}`).sort(),
+      mondayToolCatalog.map(entry => `monday_${entry.name}`).sort(),
     );
     for (const tool of tools) {
-      const entry = exampleToolCatalog.find(e => `example_${e.name}` === tool.name)!;
+      const entry = mondayToolCatalog.find(e => `monday_${e.name}` === tool.name)!;
       expect(entry.title).toBe(tool.title);
       expect(entry.description).toBe(tool.description);
       expect(Object.keys(entry.inputSchema.properties as object).sort()).toEqual(
@@ -212,39 +246,34 @@ describe('tool catalog', () => {
   });
 
   it('is deeply frozen', () => {
-    expect(Object.isFrozen(exampleToolCatalog)).toBe(true);
+    expect(Object.isFrozen(mondayToolCatalog)).toBe(true);
     const visit = (value: unknown) => {
       if (typeof value === 'object' && value !== null) {
         expect(Object.isFrozen(value)).toBe(true);
         Object.values(value).forEach(visit);
       }
     };
-    visit(exampleToolCatalog);
+    visit(mondayToolCatalog);
     expect(() => {
-      (exampleToolCatalog[0] as { name: string }).name = 'changed';
+      (mondayToolCatalog[0] as { name: string }).name = 'changed';
     }).toThrow(TypeError);
   });
 
   it('declares exactly the upstream requests each tool makes', async () => {
-    process.env.EXAMPLE_ENABLE_WRITES = 'true';
-    for (const entry of exampleToolCatalog) {
+    process.env.MONDAY_ENABLE_WRITES = 'true';
+    for (const entry of mondayToolCatalog) {
       const input = SAMPLE_INPUTS[entry.name];
       expect(input, `sample input for ${entry.name}`).toBeDefined();
-      const fetchImpl = vi.fn(async () => Response.json({ ok: true }));
-      const gw = createExampleGateway({ apiKey: KEY_A, baseUrl: BASE, fetchImpl: fetchImpl as unknown as typeof fetch });
+      const fetchImpl = stubFetch(UNIVERSAL_ROUTES);
+      const gw = createMondayGateway({ apiKey: KEY_A, fetchImpl: fetchImpl as unknown as typeof fetch });
       const result = await gw.callTool(entry.name, input!);
-      expect(result.isError, texts(result).join(' ')).toBeUndefined();
+      expect(result.isError, `${entry.name}: ${texts(result).join(' ')}`).toBeUndefined();
 
-      const declared = entry.upstream.map(op => ({
-        method: op.method,
-        path: op.path.replace(/\{(\w+)\}/g, (_, name: string) => encodeURIComponent(String(input![name] ?? ''))),
-      }));
-      const made = (fetchImpl.mock.calls as unknown as Array<[string, RequestInit]>).map(([url, init]) => ({
-        method: init.method,
-        path: new URL(url).pathname.slice(new URL(BASE).pathname.length),
-      }));
-      for (const request of made) {
-        expect(declared, `${entry.name} made ${request.method} ${request.path}`).toContainEqual(request);
+      const declared = entry.upstream.map(op => OPERATION_OF[op.operation]);
+      const made = fetchImpl.mock.calls.map(([, init]) => opName(init));
+      expect(made.length, entry.name).toBeGreaterThan(0);
+      for (const operation of made) {
+        expect(declared, `${entry.name} sent ${operation}`).toContain(operation);
       }
     }
   });

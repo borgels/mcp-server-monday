@@ -1,12 +1,31 @@
 import { ConfigError, readEnvBoolean, readEnvInteger, readEnvString, type Env } from '../config-env.js';
-import { ExampleHttpError, describeUrl, parseRetryAfterMs, requestIdFrom, SecretRedactor, UpstreamRedirectError } from '../errors.js';
+import {
+  MondayGraphqlError,
+  MondayHttpError,
+  NotSentError,
+  RETRYABLE_GRAPHQL_CODES,
+  describeUrl,
+  graphqlErrorCode,
+  nestedFailuresAsStatus,
+  parseRetryAfterMs,
+  requestIdFrom,
+  SecretRedactor,
+  UpstreamRedirectError,
+} from '../errors.js';
+import { MUTATIONS, READ_QUERIES, type MutationName, type ReadQueryName } from './documents.js';
 import { USER_AGENT } from '../version.js';
 
-export interface ExampleClientOptions {
-  /** API key. When omitted, read from EXAMPLE_API_KEY in `credentialEnv`. */
+export interface MondayClientOptions {
+  /** Personal API token (or OAuth access token). When omitted, read from MONDAY_API_KEY in `credentialEnv`. */
   apiKey?: string;
-  /** API base URL. When omitted, read from EXAMPLE_BASE_URL in `credentialEnv`. */
+  /**
+   * API address. Default https://api.monday.com (the GraphQL endpoint is /v2 on it). When omitted, read from
+   * MONDAY_BASE_URL in `credentialEnv`, else the default. Only api.monday.com is accepted unless
+   * allowCustomBaseUrl is set (loopback http is always allowed for local mocks).
+   */
   baseUrl?: string;
+  /** API version sent as the API-Version header (YYYY-MM). Default DEFAULT_API_VERSION, env MONDAY_API_VERSION. */
+  apiVersion?: string;
   /**
    * Where omitted credentials (apiKey, baseUrl) are read from. Defaults to
    * process.env for the standalone server. The gateway passes `{}`, so an
@@ -14,13 +33,13 @@ export interface ExampleClientOptions {
    */
   credentialEnv?: Env;
   fetchImpl?: typeof fetch;
-  /** Per-attempt timeout covering headers and body (default 30 s, env EXAMPLE_TIMEOUT_MS). */
+  /** Per-attempt timeout covering headers and body (default 30 s, env MONDAY_TIMEOUT_MS). */
   timeoutMs?: number;
-  /** Maximum number of concurrent upstream requests from this client (default 4, env EXAMPLE_MAX_CONCURRENCY). */
+  /** Maximum number of concurrent upstream requests from this client (default 4, env MONDAY_MAX_CONCURRENCY). */
   maxConcurrency?: number;
-  /** Largest successful response body read, in bytes (default 10 MB, env EXAMPLE_MAX_RESPONSE_BYTES). */
+  /** Largest successful response body read, in bytes (default 10 MB, env MONDAY_MAX_RESPONSE_BYTES). */
   maxResponseBytes?: number;
-  /** Total attempts for idempotent GETs on 429/502/503/504 and transient network errors (default 3). */
+  /** Total attempts for reads on 429/502/503/504, monday.com's rate-limit codes and transient network errors (default 3). */
   maxAttempts?: number;
   /** Base delay of the exponential backoff between retries (default 500 ms). */
   retryBaseDelayMs?: number;
@@ -30,25 +49,24 @@ export interface ExampleClientOptions {
    * the response is returned to the caller instead.
    */
   retryBudgetMs?: number;
-  /** Allow a base URL outside UPSTREAM_HOST_SUFFIXES (env EXAMPLE_ALLOW_CUSTOM_BASE_URL=true). */
+  /** Allow a base URL outside UPSTREAM_HOST_SUFFIXES (env MONDAY_ALLOW_CUSTOM_BASE_URL=true). */
   allowCustomBaseUrl?: boolean;
   /** Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
 }
 
-export type QueryValue = string | number | boolean | null | undefined;
+/** Header that carries the token: monday.com takes the bare token in Authorization. */
+export const API_KEY_HEADER = 'Authorization';
 
-type HttpMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+/** Hosts the token may be sent to (exact host or any subdomain). Loopback http is always allowed for local mocks. */
+export const UPSTREAM_HOST_SUFFIXES: readonly string[] = ['api.monday.com'];
 
-/** Header that carries the API key. Change it to match the upstream API; error text redaction follows it. */
-export const API_KEY_HEADER = 'X-API-Key';
+/** The documented API address. */
+export const DEFAULT_BASE_URL = 'https://api.monday.com';
 
-/**
- * Hosts the API key may be sent to (exact host or any subdomain), e.g.
- * ['api.vendor.com']. Empty: any https host. Loopback http is always allowed
- * for local mocks.
- */
-export const UPSTREAM_HOST_SUFFIXES: readonly string[] = [];
+/** The API version this server is written against (monday.com versions are YYYY-MM, four a year). */
+export const DEFAULT_API_VERSION = '2026-10';
+const API_VERSION_PATTERN = /^20\d\d-(01|04|07|10)$/;
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 const MAX_RESPONSE_BYTES_LIMIT = 100 * 1024 * 1024;
@@ -56,7 +74,6 @@ const MAX_RESPONSE_BYTES_LIMIT = 100 * 1024 * 1024;
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
 /** Largest delay accepted by Node timers. */
 const MAX_TIMER_MS = 2_147_483_647;
-/** Error codes (on `error.cause`) of connection-level failures worth retrying. */
 /** System error codes a network error may name: a fixed list, so no other text from a cause is ever shown. */
 const SHOWN_NETWORK_CODES: ReadonlySet<string> = new Set([
   'ECONNRESET',
@@ -79,6 +96,7 @@ const SHOWN_NETWORK_CODES: ReadonlySet<string> = new Set([
   'ERR_TLS_CERT_ALTNAME_INVALID',
 ]);
 
+/** Error codes (on `error.cause`) of connection-level failures worth retrying. */
 const TRANSIENT_NETWORK_CODES = new Set([
   'ECONNRESET',
   'ECONNREFUSED',
@@ -96,49 +114,54 @@ const TRANSIENT_NETWORK_CODES = new Set([
 ]);
 
 /**
- * The client as handed to tool handlers. Read-only tools get a view whose
- * non-GET methods throw (see readOnlyClient), so the write gate does not
- * depend on tool annotations alone.
+ * The client as handed to tool handlers. Read-only tools get a view without
+ * a working `mutate` (see readOnlyClient), so the write gate does not depend
+ * on tool annotations alone.
  */
 export interface UpstreamClient {
-  get<T>(path: string, query?: Record<string, QueryValue>): Promise<T>;
-  post<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T>;
-  patch<T>(path: string, body?: unknown): Promise<T>;
+  /** Run one of the fixed read documents (READ_QUERIES) and give its data. */
+  query<T>(name: ReadQueryName, variables?: Record<string, unknown>): Promise<T>;
+  /** Run one of the fixed writes (MUTATIONS) and give its data. */
+  mutate<T>(name: MutationName, variables: Record<string, unknown>): Promise<T>;
 }
 
-/**
- * A view of the client that only allows GET. A read-only tool that needs a
- * POST (e.g. a search endpoint that takes a body) should get an explicit,
- * named method here rather than the full client.
- */
+/** A view of the client that can only read. */
 export function readOnlyClient(client: UpstreamClient, toolName: string): UpstreamClient {
-  const refuse = (method: string) => async () => {
-    throw new Error(`Read-only tool ${toolName} attempted an upstream ${method}; refused.`);
-  };
   return {
-    get: (path, query) => client.get(path, query),
-    post: refuse('POST'),
-    patch: refuse('PATCH'),
+    query: (name, variables) => client.query(name, variables),
+    mutate: async () => {
+      throw new Error(`Read-only tool ${toolName} attempted an upstream write; refused.`);
+    },
   };
 }
 
+/** The status and request id of the answer a GraphQL error came in. */
+interface Answered {
+  status: number;
+  requestId?: string;
+}
+
 /**
- * Client for the upstream API. Authenticates with a single API key header.
+ * Client for the monday.com platform API (GraphQL, POST /v2). Authenticates
+ * with the token in the Authorization header and sends the API-Version
+ * header.
  *
- * Redirects are never followed, so the key cannot be forwarded to another
- * origin. Idempotent GETs are retried with backoff on throttling, gateway
- * errors and transient network failures; other methods are never retried.
- * A missing API key or base URL only fails when a request is made, so the
- * tool list can be read without credentials.
+ * Only the fixed documents in documents.ts are ever sent. Redirects are
+ * never followed, so the token cannot be forwarded to another origin. Reads
+ * are retried with backoff on throttling (HTTP 429, or monday.com's
+ * rate-limit codes in a 200 answer), gateway errors and transient network
+ * failures; writes are never retried. A missing token only fails when a
+ * request is made, so the tool list can be read without credentials.
  *
- * Each client owns a SecretRedactor holding its own key and key header;
- * errors raised by the client, and the audit and tool results of calls
- * made through it, are redacted with it.
+ * Each client owns a SecretRedactor holding its own token and header;
+ * errors raised by the client, and the audit and tool results of calls made
+ * through it, are redacted with it.
  */
-export class ExampleClient implements UpstreamClient {
+export class MondayClient implements UpstreamClient {
   readonly redactor: SecretRedactor;
   private readonly apiKey?: string;
-  readonly baseUrl?: string;
+  readonly baseUrl: string;
+  readonly apiVersion: string;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
@@ -148,30 +171,35 @@ export class ExampleClient implements UpstreamClient {
   private readonly semaphore: Semaphore;
   private readonly sleep: (ms: number) => Promise<void>;
 
-  constructor(options: ExampleClientOptions = {}) {
+  constructor(options: MondayClientOptions = {}) {
     const credentialEnv = options.credentialEnv ?? process.env;
-    this.apiKey = options.apiKey ?? readEnvString('EXAMPLE_API_KEY', credentialEnv);
+    this.apiKey = options.apiKey ?? readEnvString('MONDAY_API_KEY', credentialEnv);
     this.redactor = new SecretRedactor().addHeader(API_KEY_HEADER).addSecret(this.apiKey);
-    const baseUrl = options.baseUrl ?? readEnvString('EXAMPLE_BASE_URL', credentialEnv);
+    const baseUrl = options.baseUrl ?? readEnvString('MONDAY_BASE_URL', credentialEnv);
+    this.baseUrl = trimTrailingSlash(baseUrl ?? DEFAULT_BASE_URL);
     if (baseUrl !== undefined) {
-      this.baseUrl = trimTrailingSlash(baseUrl);
       assertSafeBaseUrl(
         this.baseUrl,
-        options.allowCustomBaseUrl ?? readEnvBoolean('EXAMPLE_ALLOW_CUSTOM_BASE_URL', false),
+        options.allowCustomBaseUrl ?? readEnvBoolean('MONDAY_ALLOW_CUSTOM_BASE_URL', false),
       );
     }
+    const apiVersion = options.apiVersion ?? readEnvString('MONDAY_API_VERSION', credentialEnv) ?? DEFAULT_API_VERSION;
+    if (!API_VERSION_PATTERN.test(apiVersion)) {
+      throw new ConfigError('MONDAY_API_VERSION must be a monday.com API version written YYYY-MM (01, 04, 07 or 10).');
+    }
+    this.apiVersion = apiVersion;
     this.fetchImpl = options.fetchImpl ?? fetch;
-    this.timeoutMs = intOption('timeoutMs', options.timeoutMs, 'EXAMPLE_TIMEOUT_MS', 30_000, 1, MAX_TIMER_MS);
+    this.timeoutMs = intOption('timeoutMs', options.timeoutMs, 'MONDAY_TIMEOUT_MS', 30_000, 1, MAX_TIMER_MS);
     this.maxResponseBytes = intOption(
       'maxResponseBytes',
       options.maxResponseBytes,
-      'EXAMPLE_MAX_RESPONSE_BYTES',
+      'MONDAY_MAX_RESPONSE_BYTES',
       DEFAULT_MAX_RESPONSE_BYTES,
       1,
       MAX_RESPONSE_BYTES_LIMIT,
     );
     this.semaphore = new Semaphore(
-      intOption('maxConcurrency', options.maxConcurrency, 'EXAMPLE_MAX_CONCURRENCY', 4, 1, 64),
+      intOption('maxConcurrency', options.maxConcurrency, 'MONDAY_MAX_CONCURRENCY', 4, 1, 64),
     );
     this.maxAttempts = intOption('maxAttempts', options.maxAttempts, undefined, 3, 1, 10);
     this.retryBaseDelayMs = intOption('retryBaseDelayMs', options.retryBaseDelayMs, undefined, 500, 0, 60_000);
@@ -179,91 +207,82 @@ export class ExampleClient implements UpstreamClient {
     this.sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
   }
 
-  async get<T>(path: string, query?: Record<string, QueryValue>): Promise<T> {
-    return this.request<T>('GET', this.buildUrl(path, query));
+  /** The GraphQL address: /v2 on the base URL. */
+  get graphqlUrl(): string {
+    return `${this.baseUrl}/v2`;
   }
 
-  async post<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T> {
-    return this.request<T>('POST', this.buildUrl(path, query), body);
-  }
-
-  async patch<T>(path: string, body?: unknown): Promise<T> {
-    return this.request<T>('PATCH', this.buildUrl(path), body);
-  }
-
-  buildUrl(path: string, query?: Record<string, QueryValue>): string {
-    if (!this.baseUrl) {
-      throw new Error('Missing EXAMPLE_BASE_URL. Set it in the MCP server environment.');
+  async query<T>(name: ReadQueryName, variables: Record<string, unknown> = {}): Promise<T> {
+    const document = Object.hasOwn(READ_QUERIES, name) ? READ_QUERIES[name] : undefined;
+    // Only a fixed read document, and never one that writes.
+    if (typeof document !== 'string' || !document.startsWith('query ') || /\bmutation\b/.test(document)) {
+      throw new NotSentError('Refused: that read is not among the documents this server sends.');
     }
-    const normalizedPath = path.startsWith('/') ? path : `/${path}`;
-    const url = new URL(`${this.baseUrl}${normalizedPath}`);
+    return this.graphql<T>(document, variables, true);
+  }
 
-    for (const [key, value] of Object.entries(query ?? {})) {
-      if (value === undefined || value === null || value === '') {
-        continue;
-      }
-      url.searchParams.set(key, String(value));
+  async mutate<T>(name: MutationName, variables: Record<string, unknown>): Promise<T> {
+    const document = Object.hasOwn(MUTATIONS, name) ? MUTATIONS[name] : undefined;
+    if (typeof document !== 'string' || !document.startsWith('mutation ')) {
+      throw new NotSentError('Refused: that write is not among the writes this server sends.');
     }
-
-    return url.toString();
+    return this.graphql<T>(document, variables, false);
   }
 
   private headers(): Record<string, string> {
     if (!this.apiKey) {
-      throw new Error('Missing EXAMPLE_API_KEY. Set it in the MCP server environment.');
+      throw new NotSentError('Missing MONDAY_API_KEY. Set it in the MCP server environment.');
     }
     return {
       Accept: 'application/json',
+      'Content-Type': 'application/json',
       'User-Agent': USER_AGENT,
+      'API-Version': this.apiVersion,
       [API_KEY_HEADER]: this.apiKey,
     };
   }
 
-  private async request<T>(method: HttpMethod, url: string, body?: unknown): Promise<T> {
-    const headers = this.headers();
-    const init: RequestInit = { method, headers };
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      init.body = JSON.stringify(body);
-    }
-
-    return this.execute(method, url, init, async response => {
+  private async graphql<T>(document: string, variables: Record<string, unknown>, read: boolean): Promise<T> {
+    const url = this.graphqlUrl;
+    const init: RequestInit = { method: 'POST', headers: this.headers(), body: JSON.stringify({ query: document, variables }) };
+    const result = await this.execute(read, url, init, async response => {
       if (isRedirect(response.status)) {
         await discardBody(response);
-        throw new UpstreamRedirectError(this.redactor.redact(redirectRefusedMessage(response, method, url)), {
+        throw new UpstreamRedirectError(this.redactor.redact(redirectRefusedMessage(response)), {
           status: response.status,
           requestId: requestIdFrom(response.headers),
         });
       }
-
       if (!response.ok) {
-        // The body is the vendor's text: it is never read into an error, a result or an audit record.
+        // The body is monday.com's text: it is never read into an error, a result or an audit record.
         await discardBody(response);
-        throw new ExampleHttpError({
+        throw new MondayHttpError({
           status: response.status,
           url: describeUrl(url),
           retryAfter: response.headers.get('retry-after') ?? undefined,
           requestId: requestIdFrom(response.headers),
         });
       }
-
-      return (await readResponseBody(response, this.maxResponseBytes)) as T;
+      const answer = await readResponseBody(response, this.maxResponseBytes);
+      return graphqlOutcome<T>(answer, { status: response.status, requestId: requestIdFrom(response.headers) });
     });
+    if ('throttled' in result) throw new MondayGraphqlError(result.codes, result.answered);
+    return result.data;
   }
 
   /**
    * Run one logical request: limit concurrency, apply the timeout, and retry
-   * idempotent GETs on retryable statuses and transient network errors
-   * within the retry budget. `handle` runs while the concurrency slot is
-   * held, so body reads count against it.
+   * reads on retryable statuses, monday.com's rate-limit codes and transient
+   * network errors within the retry budget. `handle` runs while the
+   * concurrency slot is held, so body reads count against it.
    */
   private async execute<R>(
-    method: HttpMethod,
+    retryable: boolean,
     url: string,
     init: RequestInit,
     handle: (response: Response) => Promise<R>,
   ): Promise<R> {
-    const maxAttempts = method === 'GET' ? this.maxAttempts : 1;
+    const maxAttempts = retryable ? this.maxAttempts : 1;
     let slept = 0;
 
     for (let attempt = 1; ; attempt += 1) {
@@ -278,7 +297,7 @@ export class ExampleClient implements UpstreamClient {
         } catch (error) {
           delayMs = canRetry && isTransientNetworkError(error) ? this.retryDelay(attempt, undefined, slept) : undefined;
           if (delayMs === undefined) {
-            throw this.transportError(method, url, error);
+            throw this.transportError(error);
           }
         }
 
@@ -288,22 +307,30 @@ export class ExampleClient implements UpstreamClient {
           }
           if (delayMs === undefined) {
             try {
-              return await handle(response);
+              const handled = await handle(response);
+              if (canRetry && handled && typeof handled === 'object' && 'throttled' in handled) {
+                const wait = (handled as { retryInMs?: number }).retryInMs;
+                delayMs = this.retryDelay(attempt, wait, slept);
+                if (delayMs === undefined) return handled;
+                response = undefined;
+              } else {
+                return handled;
+              }
             } catch (error) {
               // Failures while reading the body surface as raw fetch errors.
               if (isTimeoutError(error)) {
-                throw this.transportError(method, url, error);
+                throw this.transportError(error);
               }
               if (!isTransientNetworkError(error)) {
                 throw error;
               }
               delayMs = canRetry ? this.retryDelay(attempt, undefined, slept) : undefined;
               if (delayMs === undefined) {
-                throw this.transportError(method, url, error);
+                throw this.transportError(error);
               }
             }
           }
-          await discardBody(response);
+          if (response) await discardBody(response);
         }
       } finally {
         release();
@@ -326,16 +353,70 @@ export class ExampleClient implements UpstreamClient {
     return slept + delay > this.retryBudgetMs ? undefined : delay;
   }
 
-  // Our own words with the method only: the address is configuration and is not quoted.
-  private transportError(method: HttpMethod, _url: string, error: unknown): Error {
+  // Our own words only: the address is configuration and is not quoted.
+  private transportError(error: unknown): Error {
     if (isTimeoutError(error)) {
-      return new Error(this.redactor.redact(`Example API request timed out after ${this.timeoutMs} ms (${method}).`));
+      return new Error(this.redactor.redact(`monday.com API request timed out after ${this.timeoutMs} ms.`));
     }
     // Only a system error code (ECONNREFUSED, ENOTFOUND, ...) from the cause, never its message.
     const code = (error instanceof Error ? (error.cause as { code?: unknown } | undefined)?.code : undefined) ?? undefined;
     const shown = typeof code === 'string' && SHOWN_NETWORK_CODES.has(code) ? ` (${code})` : '';
-    return new Error(this.redactor.redact(`Network error calling the Example API (${method})${shown}.`), { cause: error });
+    return new Error(this.redactor.redact(`Network error calling the monday.com API${shown}.`), { cause: error });
   }
+}
+
+/**
+ * What a GraphQL body means: its data when there are no errors, a throttled
+ * request (only rate-limit codes, with monday.com's retry_in_seconds when it
+ * gives one as a number), or an error made of codes from a fixed list.
+ * monday.com's messages, locations and paths are never kept. Errors next to
+ * data are an error too: a partly carried-out answer is never passed on as if
+ * it were whole.
+ */
+function graphqlOutcome<T>(
+  answer: unknown,
+  answered: Answered,
+): { data: T } | { throttled: true; codes: string[]; answered: Answered; retryInMs?: number } {
+  const body = answer && typeof answer === 'object' && !Array.isArray(answer) ? (answer as Record<string, unknown>) : undefined;
+  if (!body) throw new MondayGraphqlError([], answered);
+  const errors = Array.isArray(body.errors) ? body.errors : [];
+  // An older error form: error_code at the top level of the body.
+  if (typeof body.error_code === 'string') errors.push({ error_code: body.error_code });
+  const data = body.data;
+  if (errors.length === 0 && data && typeof data === 'object' && !Array.isArray(data)) {
+    // A failure reported inside the data (a list of errors, an object with an error field) is reduced to its status
+    // and our own text, as for every answer: a handler that passes a vendor object on never passes the vendor's text.
+    return { data: nestedFailuresAsStatus(data) as T };
+  }
+  const codes = errors.map(graphqlErrorCode);
+  const withId = answered.requestId === undefined ? { ...answered, requestId: extensionRequestId(errors) } : answered;
+  if (codes.length > 0 && codes.every(code => RETRYABLE_GRAPHQL_CODES.has(code))) {
+    return { throttled: true, codes, answered: withId, retryInMs: retryInMs(errors) };
+  }
+  throw new MondayGraphqlError(codes, withId);
+}
+
+/** The request id monday.com puts in extensions.request_id, for support (validated by the error class). */
+function extensionRequestId(errors: unknown[]): string | undefined {
+  for (const entry of errors) {
+    const extensions = entry && typeof entry === 'object' ? (entry as { extensions?: unknown }).extensions : undefined;
+    const id = extensions && typeof extensions === 'object' ? (extensions as { request_id?: unknown }).request_id : undefined;
+    if (typeof id === 'string') return id;
+  }
+  return undefined;
+}
+
+/** The longest retry_in_seconds monday.com gave on a rate-limit error, in milliseconds (a number of 0-600 only). */
+function retryInMs(errors: unknown[]): number | undefined {
+  let longest: number | undefined;
+  for (const entry of errors) {
+    const extensions = entry && typeof entry === 'object' ? (entry as { extensions?: unknown }).extensions : undefined;
+    const seconds = extensions && typeof extensions === 'object' ? (extensions as { retry_in_seconds?: unknown }).retry_in_seconds : undefined;
+    if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 && seconds <= 600) {
+      longest = Math.max(longest ?? 0, seconds * 1000);
+    }
+  }
+  return longest;
 }
 
 /** Option value if given (validated), else the environment variable (if any), else the default. */
@@ -390,11 +471,8 @@ function isRedirect(status: number): boolean {
 }
 
 /** The redirect's Location is the vendor's text and is never quoted; only the status and our own request. */
-function redirectRefusedMessage(response: Response, method: HttpMethod, _url: string): string {
-  return (
-    `Example API responded with a redirect (HTTP ${response.status}) for ${method}; ` +
-    'redirects are not followed. Check EXAMPLE_BASE_URL.'
-  );
+function redirectRefusedMessage(response: Response): string {
+  return `monday.com API responded with a redirect (HTTP ${response.status}); redirects are not followed. Check MONDAY_BASE_URL.`;
 }
 
 function isTimeoutError(error: unknown): boolean {
@@ -473,7 +551,7 @@ async function readResponseBody(response: Response, maxBytes: number): Promise<u
   const declared = Number(response.headers.get('content-length') ?? 0);
   if (Number.isFinite(declared) && declared > maxBytes) {
     await discardBody(response);
-    throw new Error(`Example API response of ${declared} bytes exceeds the ${maxBytes} byte limit (EXAMPLE_MAX_RESPONSE_BYTES).`);
+    throw new Error(`monday.com API response of ${declared} bytes exceeds the ${maxBytes} byte limit (MONDAY_MAX_RESPONSE_BYTES).`);
   }
   let read: { bytes: Uint8Array; exceeded: boolean };
   try {
@@ -484,11 +562,11 @@ async function readResponseBody(response: Response, maxBytes: number): Promise<u
     if (isTimeoutError(error) || isTransientNetworkError(error)) {
       throw error;
     }
-    throw new Error('The Example API response could not be read.');
+    throw new Error('The monday.com API response could not be read.');
   }
   const { bytes, exceeded } = read;
   if (exceeded) {
-    throw new Error(`Example API response exceeds the ${maxBytes} byte limit (EXAMPLE_MAX_RESPONSE_BYTES).`);
+    throw new Error(`monday.com API response exceeds the ${maxBytes} byte limit (MONDAY_MAX_RESPONSE_BYTES).`);
   }
   const text = new TextDecoder().decode(bytes);
   if (!text) {
@@ -518,11 +596,11 @@ function assertSafeBaseUrl(baseUrl: string, allowCustomHost: boolean): void {
   try {
     parsed = new URL(baseUrl);
   } catch {
-    throw new ConfigError('EXAMPLE_BASE_URL is not a valid URL.');
+    throw new ConfigError('MONDAY_BASE_URL is not a valid URL.');
   }
 
   if (parsed.username || parsed.password || baseUrl.includes('?') || baseUrl.includes('#')) {
-    throw new ConfigError('EXAMPLE_BASE_URL must not contain credentials, a query string or a fragment.');
+    throw new ConfigError('MONDAY_BASE_URL must not contain credentials, a query string or a fragment.');
   }
 
   if (isLocalHost(parsed.hostname) && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
@@ -547,8 +625,8 @@ function assertSafeBaseUrl(baseUrl: string, allowCustomHost: boolean): void {
 
   // The host is not quoted: it is a configuration value.
   throw new ConfigError(
-    `Refusing to send the API key to that host: EXAMPLE_BASE_URL must be on ${UPSTREAM_HOST_SUFFIXES.join(', ')}. ` +
-      'Set EXAMPLE_ALLOW_CUSTOM_BASE_URL=true to allow another host.',
+    `Refusing to send the API key to that host: MONDAY_BASE_URL must be on ${UPSTREAM_HOST_SUFFIXES.join(', ')}. ` +
+      'Set MONDAY_ALLOW_CUSTOM_BASE_URL=true to allow another host.',
   );
 }
 
