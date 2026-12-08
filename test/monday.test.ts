@@ -3,8 +3,24 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { activityTime, boardSummary } from '../src/monday/items.js';
 import { READ_QUERIES } from '../src/monday/documents.js';
+import { DAILY_LIMIT_REFUSED, MondayClient, nextMidnightUtc } from '../src/monday/client.js';
 import { columnJson, columnValuesJson, findColumn, statusLabels, toColumn, type BoardColumn } from '../src/monday/values.js';
-import { boardData, COLUMNS, columnsData, gateway, itemData, itemsPageData, makeClient, ME, opName, stubFetch, texts, vars } from './helpers.js';
+import {
+  boardData,
+  COLUMNS,
+  columnsData,
+  gateway,
+  itemContextAsData,
+  itemContextData,
+  itemData,
+  itemsPageData,
+  makeClient,
+  ME,
+  opName,
+  stubFetch,
+  texts,
+  vars,
+} from './helpers.js';
 
 const originalEnv = { ...process.env };
 beforeEach(() => {
@@ -288,10 +304,8 @@ describe('the person', () => {
 
 describe('set_status and assign_item', () => {
   const ROUTES = {
-    ItemBoard: { body: { items: [{ id: '2001', board: { id: '1001' } }] } },
-    BoardColumns: { body: { boards: [{ id: '1001', columns: COLUMNS }] } },
+    ItemContext: { body: itemContextData(itemData('2001', 'n', { people: ['12', '13'] })) },
     Me: { body: ME },
-    Item: { body: { items: [{ ...itemData('2001', 'n', { people: ['12', '13'] }), parent_item: null, subitems: [], updates: [] }] } },
     ChangeValues: { body: { change_multiple_column_values: { id: '2001', name: 'n' } } },
   };
 
@@ -327,7 +341,7 @@ describe('set_status and assign_item', () => {
         value.id === 'person' ? { ...value, persons_and_teams: [{ id: '12', kind: 'person' }, { id: '13', kind: 'team' }] } : value,
       ),
     };
-    const routes = { ...ROUTES, Item: { body: { items: [{ ...withTeam, parent_item: null, subitems: [], updates: [] }] } } };
+    const routes = { ...ROUTES, ItemContext: { body: itemContextData(withTeam as { id: string; column_values: unknown[] }) } };
     const cases: Array<[string, Array<string | number>, unknown]> = [
       ['add', [14], { person: { personsAndTeams: [{ id: 12, kind: 'person' }, { id: 13, kind: 'team' }, { id: 14, kind: 'person' }] } }],
       ['remove', [13], { person: { personsAndTeams: [{ id: 12, kind: 'person' }, { id: 13, kind: 'team' }] } }],
@@ -348,13 +362,89 @@ describe('set_status and assign_item', () => {
 
   it('asks which column when the board has two of the kind', async () => {
     const twoStatus = [...COLUMNS, { id: 'status_2', title: 'Approval', type: 'status', settings: { labels: { '0': 'Yes' } } }];
-    const { gw, fetchImpl } = gateway({ ...ROUTES, BoardColumns: { body: { boards: [{ id: '1001', columns: twoStatus }] } } });
+    const { gw, fetchImpl } = gateway({ ...ROUTES, ItemContext: { body: itemContextData(itemData('2001', 'n'), twoStatus) } });
     const result = await gw.callTool('set_status', { itemId: '2001', label: 'Done' });
     expect(result.isError).toBe(true);
     expect(texts(result)[0]).toContain('status');
     expect(fetchImpl.mock.calls.some(([, init]) => opName(init) === 'ChangeValues')).toBe(false);
     const named = await gw.callTool('set_status', { itemId: '2001', label: 'Yes', columnId: 'status_2' });
     expect(named.isError).toBeUndefined();
+  });
+});
+
+describe('requests per change', () => {
+  const asPerson = { actAs: { email: 'mette@example-co.test' } };
+  const ops = (fetchImpl: { mock: { calls: unknown[][] } }) => fetchImpl.mock.calls.map(call => opName(call[1] as RequestInit));
+
+  it('sets a status in two requests, also for a person: the item with its board and the person, then the change', async () => {
+    const routes = {
+      ItemContext: { body: itemContextData(itemData('2001', 'n')) },
+      ItemContextAs: { body: itemContextAsData(itemData('2001', 'n'), { id: '41', email: 'mette@example-co.test' }) },
+      ChangeValues: { body: { change_multiple_column_values: { id: '2001', name: 'n' } } },
+    };
+    const token = gateway(routes);
+    expect((await token.gw.callTool('set_status', { itemId: '2001', label: 'Done' })).isError).toBeUndefined();
+    expect(ops(token.fetchImpl)).toEqual(['ItemContext', 'ChangeValues']);
+    const person = gateway(routes);
+    expect((await person.gw.callTool('set_status', { itemId: '2001', label: 'Done' }, asPerson)).isError).toBeUndefined();
+    expect(ops(person.fetchImpl)).toEqual(['ItemContextAs', 'ChangeValues']);
+    expect(vars(person.fetchImpl.mock.calls[0]?.[1])).toEqual({ ids: ['2001'], emails: ['mette@example-co.test'] });
+  });
+
+  it('refuses a viewer in the same request, before the change', async () => {
+    const { gw, fetchImpl } = gateway({
+      ItemContextAs: { body: itemContextAsData(itemData('2001', 'n'), { id: '41', email: 'mette@example-co.test', is_view_only: true }) },
+    });
+    const result = await gw.callTool('set_status', { itemId: '2001', label: 'Done' }, asPerson);
+    expect(result).toMatchObject({ isError: true, actAsRefused: 'no_user' });
+    expect(ops(fetchImpl)).toEqual(['ItemContextAs']);
+  });
+
+  it('assigns, and changes an item without its board, in two requests', async () => {
+    const routes = {
+      ItemContextAs: { body: itemContextAsData(itemData('2001', 'n', { people: ['12'] }), { id: '41', email: 'mette@example-co.test' }) },
+      ChangeValues: { body: { change_multiple_column_values: { id: '2001', name: 'n' } } },
+    };
+    const assign = gateway(routes);
+    const assigned = await assign.gw.callTool('assign_item', { itemId: '2001', userIds: ['me'] }, asPerson);
+    expect(assigned.isError).toBeUndefined();
+    expect(ops(assign.fetchImpl)).toEqual(['ItemContextAs', 'ChangeValues']);
+    expect(JSON.parse(String(vars(assign.fetchImpl.mock.calls[1]?.[1]).values))).toEqual({
+      person: { personsAndTeams: [{ id: 12, kind: 'person' }, { id: 41, kind: 'person' }] },
+    });
+    const change = gateway(routes);
+    expect((await change.gw.callTool('update_item', { itemId: '2001', values: { status: 'Done' } }, asPerson)).isError).toBeUndefined();
+    expect(ops(change.fetchImpl)).toEqual(['ItemContextAs', 'ChangeValues']);
+  });
+});
+
+describe('the daily limit', () => {
+  const limited = { errors: [{ message: 'Daily limit exceeded', extensions: { code: 'DAILY_LIMIT_EXCEEDED' } }] };
+
+  it('sends nothing more after monday.com says the daily limit is used up, until midnight UTC', async () => {
+    for (const answer of [{ status: 200, body: limited }, { status: 429, body: limited }]) {
+      let now = Date.UTC(2026, 11, 8, 15, 0, 0);
+      const fetchImpl = stubFetch({ Me: answer });
+      const client = new MondayClient({ apiKey: 'fake-monday-token-aaaabbbbcccc', fetchImpl, now: () => now, maxAttempts: 1 }); // gitleaks:allow
+      await expect(client.query('me')).rejects.toThrow('DAILY_LIMIT_EXCEEDED');
+      await expect(client.query('me')).rejects.toThrow(DAILY_LIMIT_REFUSED);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      now = Date.UTC(2026, 11, 9, 0, 0, 1);
+      await expect(client.query('me')).rejects.toThrow('DAILY_LIMIT_EXCEEDED');
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it('keeps an ordinary 429 an ordinary error, and keeps sending', async () => {
+    const fetchImpl = stubFetch({ Me: { status: 429, body: { errors: [{ extensions: { code: 'RATE_LIMIT_EXCEEDED' } }] } } });
+    const client = new MondayClient({ apiKey: 'fake-monday-token-aaaabbbbcccc', fetchImpl, maxAttempts: 1 }); // gitleaks:allow
+    await expect(client.query('me')).rejects.toThrow('429');
+    await expect(client.query('me')).rejects.toThrow('429');
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it('finds the next midnight UTC', () => {
+    expect(new Date(nextMidnightUtc(Date.UTC(2026, 11, 31, 23, 59))).toISOString()).toBe('2027-01-01T00:00:00.000Z');
   });
 });
 

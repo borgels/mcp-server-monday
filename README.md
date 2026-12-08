@@ -178,7 +178,7 @@ monday.com limits how much an account can call its API, also through this server
 - **Complexity**: each query costs points; a token has a budget per minute. Reads that were refused for the budget are tried again after the wait monday.com gives (`retry_in_seconds`); changes are never repeated.
 - **Requests per minute** and **concurrent requests** per account, by plan.
 
-A refused call names the limit in our own words (`DAILY_LIMIT_EXCEEDED`, `COMPLEXITY_BUDGET_EXHAUSTED` and the like). `board_summary` reads up to 2,000 items in pages of 500, and `my_items` looks at up to 10 boards, so each is a handful of calls.
+A refused call names the limit in our own words (`DAILY_LIMIT_EXCEEDED`, `COMPLEXITY_BUDGET_EXHAUSTED` and the like). Once monday.com has said the daily limit is used up, the client sends nothing more until midnight UTC, when monday.com resets it, and refuses with its own text instead; a batch then stops costing calls row by row. The change tools ask for what they need in as few requests as they can: `set_status`, `assign_item`, and `update_item` without `boardId` read the item, its board's columns and (with a person) the person in one request, then make the change, so they cost two calls. `board_summary` reads up to 2,000 items in pages of 500, and `my_items` looks at up to 10 boards, so each is a handful of calls.
 
 The server sends API version `2026-10` by default; set `MONDAY_API_VERSION` to use another supported version. Check monday.com's API changelog for changes to authentication in later versions before you move to them.
 

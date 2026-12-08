@@ -56,12 +56,14 @@ export async function personId(client: UpstreamClient): Promise<string> {
     return id;
   }
   const data = await client.query<Data>('userByEmail', { emails: [actAs.email] });
-  const users = Array.isArray(data.users) ? data.users.map(obj) : [];
+  return personFromUsers(data.users, actAs.email);
+}
+
+/** The person's user id among the users a lookup by email gave (see personId), else ActAsRefusedError('no_user'). */
+function personFromUsers(list: unknown, email: string): string {
+  const users = Array.isArray(list) ? list.map(obj) : [];
   const matches = users.filter(
-    user =>
-      typeof user.email === 'string' &&
-      user.email.trim().toLowerCase() === actAs.email &&
-      user.status === 'ACTIVE',
+    user => typeof user.email === 'string' && user.email.trim().toLowerCase() === email && user.status === 'ACTIVE',
   );
   // Only a member or an admin: both flags must say so (a missing flag is not taken as false).
   if (matches.length === 1 && (matches[0]?.is_guest !== false || matches[0]?.is_view_only !== false)) {
@@ -70,6 +72,29 @@ export async function personId(client: UpstreamClient): Promise<string> {
   const id = matches.length === 1 ? idOf(matches[0]?.id) : null;
   if (id === null) throw new ActAsRefusedError('no_user');
   return id;
+}
+
+/**
+ * What a change to one item needs, in one request: the item's board and its columns, the item's people values, and
+ * with a person from the host the person's user (checked as personId does). Saves the separate requests for the board,
+ * the columns, the item and the person: monday.com counts every request against the account's daily limit.
+ */
+async function itemContext(
+  client: UpstreamClient,
+  itemId: string,
+  withPerson = true,
+): Promise<{ boardId: string; columns: BoardColumn[]; item: Data; person?: string }> {
+  const actAs = withPerson ? currentActAs() : undefined;
+  const data = actAs
+    ? await client.query<Data>('itemContextAs', { ids: [itemId], emails: [actAs.email] })
+    : await client.query<Data>('itemContext', { ids: [itemId] });
+  // The person first: a change for a person who may not make it is refused as such, whatever the item.
+  const person = actAs ? personFromUsers(data.users, actAs.email) : undefined;
+  const item = first(data.items);
+  const board = obj(item?.board);
+  const boardId = idOf(board.id);
+  if (!item || boardId === null) throw new NotSentError(NO_ITEM);
+  return { boardId, columns: columnsOf(board), item, ...(person !== undefined ? { person } : {}) };
 }
 
 /** Before a change made for a person the host named: the person must have a user, or nothing is sent. */
@@ -105,13 +130,6 @@ export async function boardColumns(client: UpstreamClient, boardId: string): Pro
   const board = first(data.boards);
   if (!board) throw new NotSentError(NO_BOARD);
   return columnsOf(board);
-}
-
-export async function boardOfItem(client: UpstreamClient, itemId: string): Promise<string> {
-  const data = await client.query<Data>('itemBoard', { ids: [itemId] });
-  const boardId = idOf(obj(first(data.items)?.board).id);
-  if (boardId === null) throw new NotSentError(NO_ITEM);
-  return boardId;
 }
 
 /** The column a tool names, or the board's only column of a type when none is named. */
@@ -593,9 +611,16 @@ export async function updateItem(
   if (input.name === undefined && (input.values === undefined || Object.keys(input.values).length === 0)) {
     throw new NotSentError('Refused: give a new name or at least one column value; nothing was sent.');
   }
-  const person = await changeAsPerson(client);
-  const boardId = input.boardId ?? (await boardOfItem(client, input.itemId));
-  const columns = await boardColumns(client, boardId);
+  let person: string | undefined;
+  let boardId: string;
+  let columns: BoardColumn[];
+  if (input.boardId === undefined) {
+    ({ person, boardId, columns } = await itemContext(client, input.itemId));
+  } else {
+    person = await changeAsPerson(client);
+    boardId = input.boardId;
+    columns = await boardColumns(client, boardId);
+  }
   const me = await meFor(client, person, asksForMe(input.values));
   const all: Record<string, ColumnValueInput> = { ...(input.values ?? {}) };
   if (input.name !== undefined) all.name = input.name;
@@ -608,10 +633,9 @@ export async function updateItem(
   return { item: slim(data.change_multiple_column_values) };
 }
 
+/** Two requests: the item's context (with the person) and the change. */
 export async function setStatus(client: UpstreamClient, input: { itemId: string; label: string; columnId?: string }) {
-  await changeAsPerson(client);
-  const boardId = await boardOfItem(client, input.itemId);
-  const columns = await boardColumns(client, boardId);
+  const { boardId, columns } = await itemContext(client, input.itemId);
   const column = pickColumn(columns, STATUS_TYPES, input.columnId, 'status');
   const { labels } = statusLabels(column);
   const found = labels.find(label => label.label.trim().toLowerCase() === input.label.trim().toLowerCase());
@@ -641,9 +665,7 @@ export async function assignItem(
   client: UpstreamClient,
   input: { itemId: string; userIds: Array<string | number>; columnId?: string; mode?: 'replace' | 'add' | 'remove' },
 ) {
-  const person = await changeAsPerson(client);
-  const boardId = await boardOfItem(client, input.itemId);
-  const columns = await boardColumns(client, boardId);
+  const { person, boardId, columns, item } = await itemContext(client, input.itemId);
   const column = pickColumn(columns, PEOPLE_TYPES, input.columnId, 'people');
   const me = await meFor(client, person, wantsMe(input.userIds));
   const given = input.userIds.map(entry => userIdOf(entry, me, 'userIds'));
@@ -651,8 +673,7 @@ export async function assignItem(
   // Who is on the column now, people and teams apart: a team stays a team (only people are added or taken off).
   let entries: Array<{ id: string; kind: 'person' | 'team' }> = given.map(id => ({ id, kind: 'person' as const }));
   if (mode !== 'replace') {
-    const current = await client.query<Data>('item', { ids: [input.itemId], updates: 0 });
-    const now = currentPeople(first(current.items), column.id);
+    const now = currentPeople(item, column.id);
     const isGiven = (entry: { id: string; kind: string }) => entry.kind === 'person' && given.includes(entry.id);
     entries =
       mode === 'add'
@@ -692,7 +713,7 @@ export async function createSubitem(
         'Refused: column values for a first subitem cannot be checked; create it with a name only, then change it. Nothing was sent.',
       );
     }
-    const columns = await boardColumns(client, await boardOfItem(client, subId));
+    const { columns } = await itemContext(client, subId, false);
     values = columnValuesJson(columns, input.values, await meFor(client, person, asksForMe(input.values)));
   }
   const data = await client.mutate<Data>('createSubitem', {
@@ -749,8 +770,9 @@ export async function deleteItem(client: UpstreamClient, input: { itemId: string
 }
 
 export async function duplicateItem(client: UpstreamClient, input: { itemId: string; boardId?: string; withUpdates?: boolean }) {
-  await changeAsPerson(client);
-  const boardId = input.boardId ?? (await boardOfItem(client, input.itemId));
+  let boardId = input.boardId;
+  if (boardId === undefined) boardId = (await itemContext(client, input.itemId)).boardId;
+  else await changeAsPerson(client);
   const data = await client.mutate<Data>('duplicateItem', { boardId, itemId: input.itemId, withUpdates: input.withUpdates ?? false });
   return { item: slim(data.duplicate_item) };
 }
