@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ActAsRefusedError, normaliseActAs } from '../src/act-as.js';
 import { currentActAs } from '../src/monday/policy.js';
 import { createMondayGateway } from '../src/gateway.js';
-import { columnsData, itemData, opName, vars } from './helpers.js';
+import { columnsData, itemData, opName, vars, guardAnswer } from './helpers.js';
 
 const KEY = 'Zq7pX2vK9mWb4TnR8yLc3HdJ6fGs1QeU';
 const EMAIL = 'Mette.Hansen@Demobyg.test';
@@ -46,6 +46,8 @@ function gateway(refuse?: ActAsRefusedError) {
     const op = opName(init);
     const variables = vars(init);
     sent.push({ op, variables });
+    const guard = guardAnswer(init);
+    if (guard) return json({ data: guard });
     switch (op) {
       case 'UserByEmail': {
         const email = String((variables.emails as string[])[0]);

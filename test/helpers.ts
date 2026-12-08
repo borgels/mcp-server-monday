@@ -48,9 +48,26 @@ const jsonResponse = (body: unknown, status = 200) =>
  * A stub body without `data` or `errors` is wrapped in `{ data }`. An
  * unknown operation answers 404.
  */
+/**
+ * The board guard's answer (src/monday/board-guard.ts) when a test gives none: every board or item asked for is on a
+ * public board in an open workspace, and the person asked for is an active member.
+ */
+export function guardAnswer(init?: RequestInit): Record<string, unknown> | undefined {
+  const op = opName(init);
+  if (op !== 'GuardBoards' && op !== 'GuardItems') return undefined;
+  const variables = (JSON.parse(String(init?.body ?? '{}')) as { variables?: { ids?: string[]; emails?: string[] } }).variables ?? {};
+  const board = (id: string) => ({ id, board_kind: 'public', workspace: { id: '501', kind: 'open' }, subscribers: [], team_subscribers: [] });
+  const users = (variables.emails ?? []).map(email => ({ id: '11', email, status: 'ACTIVE', is_guest: false, is_view_only: false }));
+  return op === 'GuardBoards'
+    ? { boards: (variables.ids ?? []).map(board), users }
+    : { items: (variables.ids ?? []).map(id => ({ id, board: board('1001') })), users };
+}
+
 export function stubFetch(routes: Record<string, Stub>) {
   return vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
     const key = opName(init) ?? '';
+    const guard = routes[key] ? undefined : guardAnswer(init);
+    if (guard) return jsonResponse({ data: guard }, 200);
     const stub = routes[key];
     if (!stub) return jsonResponse({ errors: [{ message: `no stub for ${key}` }] }, 404);
     if (stub.raw !== undefined) {
@@ -155,7 +172,8 @@ export function itemData(
 
 /** The answer to ItemContext: an item with its board's columns and its column values (people kept). */
 export function itemContextData(item: { id: string; column_values: unknown[] }, columns: unknown[] = COLUMNS, boardId = '1001') {
-  return { items: [{ id: item.id, board: { id: boardId, columns }, column_values: item.column_values }] };
+  const access = { board_kind: 'public', workspace: { id: '501', kind: 'open' }, subscribers: [], team_subscribers: [] };
+  return { items: [{ id: item.id, board: { id: boardId, ...access, columns }, column_values: item.column_values }] };
 }
 
 /** The answer to ItemContextAs: ItemContext and the person's user. */
@@ -222,6 +240,8 @@ export const STANDARD_ROUTES: Record<string, Stub> = {
 
 /** The standard answer to one request (see STANDARD_ROUTES), for a stand-in fetch written in a test. */
 export function standardAnswer(init?: RequestInit): Response {
+  const guard = guardAnswer(init);
+  if (guard) return new Response(JSON.stringify({ data: guard }), { status: 200, headers: { 'content-type': 'application/json' } });
   const stub = STANDARD_ROUTES[opName(init) ?? ''];
   return new Response(JSON.stringify(stub ? { data: stub.body } : { errors: [{ message: 'no stub' }] }), {
     status: stub ? 200 : 404,
