@@ -1,0 +1,161 @@
+/**
+ * Every GraphQL document this server sends to the monday.com platform API
+ * (https://developer.monday.com/api-reference). The client sends nothing
+ * else: a read names one of READ_QUERIES and a write one of MUTATIONS. A read
+ * document never holds a mutation, and the client checks that before it
+ * sends one.
+ *
+ * The documents ask only for the fields a tool gives on. Nothing here changes
+ * users, teams, permissions, account settings or webhooks, and nothing
+ * deletes a board, a group or a workspace.
+ */
+
+/** The fields of a column value every tool returns, with the typed fields whose `text` is empty. */
+const COLUMN_VALUE = `id type text value column { title }
+      ... on StatusValue { index label is_done }
+      ... on PeopleValue { persons_and_teams { id kind } }
+      ... on DateValue { date time }
+      ... on TimelineValue { from to }
+      ... on MirrorValue { display_value }
+      ... on BoardRelationValue { display_value linked_item_ids }
+      ... on DependencyValue { display_value linked_item_ids }
+      ... on FormulaValue { display_value }`;
+
+/** The fields of an item in a list. */
+const ITEM = `id name state created_at updated_at url
+    group { id title }
+    board { id name }
+    column_values { ${COLUMN_VALUE} }`;
+
+const PAGE = 'cursor items';
+
+export const READ_QUERIES = Object.freeze({
+  me: `query Me {
+  me { id name email account { id name slug } }
+}`,
+  userByEmail: `query UserByEmail($emails: [String!]) {
+  users(emails: $emails, limit: 5) { id email status }
+}`,
+  workspaces: `query Workspaces($limit: Int!, $page: Int!) {
+  workspaces(limit: $limit, page: $page, state: active) { id name kind description }
+}`,
+  boards: `query Boards($limit: Int!, $page: Int!, $workspaceIds: [ID], $state: State) {
+  boards(limit: $limit, page: $page, workspace_ids: $workspaceIds, state: $state, order_by: used_at) {
+    id name description state type board_kind workspace_id items_count updated_at url
+  }
+}`,
+  board: `query Board($ids: [ID!]) {
+  boards(ids: $ids) {
+    id name description state type board_kind workspace_id items_count updated_at url
+    owners { id name }
+    columns { id title type settings }
+    groups { id title color position archived }
+  }
+}`,
+  boardColumns: `query BoardColumns($ids: [ID!]) {
+  boards(ids: $ids) { id columns { id title type settings } }
+}`,
+  itemsPage: `query ItemsPage($ids: [ID!], $limit: Int!, $queryParams: ItemsQuery) {
+  boards(ids: $ids) {
+    items_page(limit: $limit, query_params: $queryParams) {
+      ${PAGE} { ${ITEM} }
+    }
+  }
+}`,
+  nextItemsPage: `query NextItemsPage($cursor: String!, $limit: Int!) {
+  next_items_page(cursor: $cursor, limit: $limit) {
+    ${PAGE} { ${ITEM} }
+  }
+}`,
+  item: `query Item($ids: [ID!], $updates: Int!) {
+  items(ids: $ids) {
+    ${ITEM}
+    parent_item { id name }
+    subitems { id name state column_values { ${COLUMN_VALUE} } }
+    updates(limit: $updates) { id text_body created_at creator { id name } }
+  }
+}`,
+  itemBoard: `query ItemBoard($ids: [ID!]) {
+  items(ids: $ids) { id board { id } }
+}`,
+  updates: `query Updates($ids: [ID!], $limit: Int!, $page: Int!) {
+  items(ids: $ids) {
+    id name
+    updates(limit: $limit, page: $page) {
+      id text_body created_at updated_at creator { id name }
+      replies { id text_body created_at creator { id name } }
+    }
+  }
+}`,
+  users: `query Users($limit: Int!, $page: Int!, $name: String, $emails: [String!]) {
+  users(limit: $limit, page: $page, name: $name, emails: $emails) {
+    id name email title status teams { id name }
+  }
+}`,
+  teams: `query Teams {
+  teams { id name users { id name } }
+}`,
+  activity: `query Activity($ids: [ID!], $limit: Int!, $page: Int!, $from: ISO8601DateTime, $to: ISO8601DateTime) {
+  boards(ids: $ids) {
+    id name
+    activity_logs(limit: $limit, page: $page, from: $from, to: $to) { id event entity created_at user_id data }
+  }
+}`,
+});
+
+export type ReadQueryName = keyof typeof READ_QUERIES;
+
+export const MUTATIONS = Object.freeze({
+  createItem: `mutation CreateItem($boardId: ID!, $groupId: String, $name: String!, $values: JSON, $labels: Boolean) {
+  create_item(board_id: $boardId, group_id: $groupId, item_name: $name, column_values: $values, create_labels_if_missing: $labels) {
+    id name url group { id title } board { id }
+  }
+}`,
+  createSubitem: `mutation CreateSubitem($parentId: ID!, $name: String!, $values: JSON, $labels: Boolean) {
+  create_subitem(parent_item_id: $parentId, item_name: $name, column_values: $values, create_labels_if_missing: $labels) {
+    id name url board { id }
+  }
+}`,
+  changeValues: `mutation ChangeValues($boardId: ID!, $itemId: ID!, $values: JSON!, $labels: Boolean) {
+  change_multiple_column_values(board_id: $boardId, item_id: $itemId, column_values: $values, create_labels_if_missing: $labels) {
+    id name
+  }
+}`,
+  moveToGroup: `mutation MoveToGroup($itemId: ID!, $groupId: String!) {
+  move_item_to_group(item_id: $itemId, group_id: $groupId) { id group { id title } }
+}`,
+  archiveItem: `mutation ArchiveItem($itemId: ID!) {
+  archive_item(item_id: $itemId) { id state }
+}`,
+  deleteItem: `mutation DeleteItem($itemId: ID!) {
+  delete_item(item_id: $itemId) { id }
+}`,
+  duplicateItem: `mutation DuplicateItem($boardId: ID!, $itemId: ID!, $withUpdates: Boolean) {
+  duplicate_item(board_id: $boardId, item_id: $itemId, with_updates: $withUpdates) { id name }
+}`,
+  createUpdate: `mutation CreateUpdate($itemId: ID!, $body: String!, $parentId: ID) {
+  create_update(item_id: $itemId, body: $body, parent_id: $parentId) { id created_at }
+}`,
+  editUpdate: `mutation EditUpdate($id: ID!, $body: String!) {
+  edit_update(id: $id, body: $body) { id }
+}`,
+  deleteUpdate: `mutation DeleteUpdate($id: ID!) {
+  delete_update(id: $id) { id }
+}`,
+  createGroup: `mutation CreateGroup($boardId: ID!, $name: String!) {
+  create_group(board_id: $boardId, group_name: $name) { id title }
+}`,
+  createBoard: `mutation CreateBoard($name: String!, $kind: BoardKind!, $workspaceId: ID, $templateId: ID, $description: String) {
+  create_board(board_name: $name, board_kind: $kind, workspace_id: $workspaceId, template_id: $templateId, description: $description) {
+    id name url
+  }
+}`,
+  createColumn: `mutation CreateColumn($boardId: ID!, $title: String!, $type: ColumnType!, $description: String) {
+  create_column(board_id: $boardId, title: $title, column_type: $type, description: $description) { id title type }
+}`,
+  notify: `mutation Notify($userId: ID!, $targetId: ID!, $text: String!, $targetType: NotificationTargetType!) {
+  create_notification(user_id: $userId, target_id: $targetId, text: $text, target_type: $targetType) { text }
+}`,
+});
+
+export type MutationName = keyof typeof MUTATIONS;

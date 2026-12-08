@@ -1,13 +1,13 @@
 import { z } from 'zod/v4';
-import { UNTRUSTED_CONTENT_NOTE } from './example/annotations.js';
-import { ExampleClient, type ExampleClientOptions } from './example/client.js';
+import { UNTRUSTED_CONTENT_NOTE } from './monday/annotations.js';
+import { DEFAULT_API_VERSION, DEFAULT_BASE_URL, MondayClient, type MondayClientOptions } from './monday/client.js';
 import {
   isToolDisabled,
   resolveInstancePolicy,
   runInCallScope,
   TOOL_PREFIX,
   type InstancePolicy,
-} from './example/policy.js';
+} from './monday/policy.js';
 import { ActAsRefusedError, actAsRefusalInForm, normaliseActAs, type ActAs, type ActAsRefusal } from './act-as.js';
 import { ConfigError } from './config-env.js';
 import { failureMetadata, formatUnknownError, redactDeep, SecretRedactor, vendorRequestId, type FailureMetadata, type Redactor } from './errors.js';
@@ -18,37 +18,37 @@ import { FUNCTIONS_VERSION, type FunctionId } from './functions.js';
 import {
   asBatchOutcome,
   auditRejectedCall,
-  EXAMPLE_TOOLS,
+  MONDAY_TOOLS,
   executeTool,
   findTool,
   validateStartupConfig,
   type CallContext,
   type ToolDefinition,
   type UpstreamOperation,
-} from './tools/example.js';
+} from './tools/monday.js';
 
 /**
  * Embeddable entry point (package export `./gateway`): an embedding host,
  * such as an MCP gateway that does its own per-user authorization, lists
  * `tools` and invokes `callTool`. Tool definitions, input validation,
  * instance policy and audit are shared with the MCP server in
- * src/tools/example.ts.
+ * src/tools/monday.ts.
  *
  * Several gateway instances (for example one per tenant) can run in one
  * process. Each instance uses only the credentials passed to
- * createExampleGateway (never EXAMPLE_API_KEY or EXAMPLE_BASE_URL from the
+ * createMondayGateway (never MONDAY_API_KEY or MONDAY_BASE_URL from the
  * environment) and redacts errors with its own secrets only.
  *
  * Instance policy (writes, disabled tools, audit) comes from the host when it
- * passes `policy`: that instance then reads none of EXAMPLE_ENABLE_WRITES,
- * EXAMPLE_DISABLED_TOOLS, EXAMPLE_AUDIT_LOG or EXAMPLE_ALLOW_CUSTOM_BASE_URL,
+ * passes `policy`: that instance then reads none of MONDAY_ENABLE_WRITES,
+ * MONDAY_DISABLED_TOOLS, MONDAY_AUDIT_LOG or MONDAY_ALLOW_CUSTOM_BASE_URL,
  * so two tenants in one process can have different settings. Without
  * `policy` the instance uses the environment, as the MCP server does. Limits
  * (timeouts, retries) are still read from the environment and apply to every
  * instance.
  */
 
-export type { AuditSink, InstancePolicy } from './example/policy.js';
+export type { AuditSink, InstancePolicy } from './monday/policy.js';
 export { ACT_AS_REFUSALS, ACT_AS_TEXTS } from './act-as.js';
 export { MAX_BATCH_ITEMS } from './batch.js';
 export { FUNCTIONS, FUNCTIONS_VERSION, functionLabelProblems, isFunctionId } from './functions.js';
@@ -157,11 +157,14 @@ export interface GatewayToolCatalogEntry {
   readonly broad: boolean;
 }
 
-export interface ExampleGatewayOptions extends Omit<ExampleClientOptions, 'apiKey' | 'baseUrl' | 'credentialEnv'> {
+export interface MondayGatewayOptions extends Omit<MondayClientOptions, 'apiKey' | 'baseUrl' | 'credentialEnv'> {
   /** API key of this instance. Required; never read from the environment. */
   apiKey: string;
-  /** API base URL of this instance. Required; never read from the environment. */
-  baseUrl: string;
+  /**
+   * API address of this instance. Optional: the documented https://api.monday.com is the default, and only that host
+   * is accepted unless allowCustomBaseUrl is set. Never read from the environment.
+   */
+  baseUrl?: string;
   /**
    * Instance policy from the host. When given, the instance reads no policy
    * or audit variables from the environment (see InstancePolicy). A host
@@ -228,16 +231,16 @@ function deepFreeze<T>(value: T): T {
 }
 
 /** All tools, as gateway definitions (names without the prefix). */
-export const exampleGatewayTools: GatewayToolDefinition[] = EXAMPLE_TOOLS.map(toGatewayDefinition);
+export const mondayGatewayTools: GatewayToolDefinition[] = MONDAY_TOOLS.map(toGatewayDefinition);
 
 /**
  * The tool catalog: every tool with its gateway definition and the upstream
  * requests it may make. Generated from the same tool table as the MCP server
- * and `exampleGatewayTools`, and deeply frozen. Hosts can use it to build
+ * and `mondayGatewayTools`, and deeply frozen. Hosts can use it to build
  * their own permission model without creating a gateway instance.
  */
-export const exampleToolCatalog: readonly GatewayToolCatalogEntry[] = deepFreeze(
-  EXAMPLE_TOOLS.map(tool => ({
+export const mondayToolCatalog: readonly GatewayToolCatalogEntry[] = deepFreeze(
+  MONDAY_TOOLS.map(tool => ({
     ...toGatewayDefinition(tool),
     upstream: tool.upstream.map(operation => ({ ...operation })),
     broad: tool.broad === true,
@@ -247,20 +250,20 @@ export const exampleToolCatalog: readonly GatewayToolCatalogEntry[] = deepFreeze
 /**
  * What the server says about itself for a host that labels and checks tools: the version of the business function
  * list its tools are labelled against (src/functions.ts), and the vendor's API version when it is known (`"v2"`, a
- * date), so a host can see when either has changed. The Example API has no version of its own, so it is null here.
+ * date), so a host can see when either has changed: the monday.com API version the server sends by default.
  */
 export interface GatewayServerInfo {
   readonly functionsVersion: number;
   readonly vendorApi: string | null;
 }
 
-export const exampleServerInfo: GatewayServerInfo = Object.freeze({ functionsVersion: FUNCTIONS_VERSION, vendorApi: null });
+export const mondayServerInfo: GatewayServerInfo = Object.freeze({ functionsVersion: FUNCTIONS_VERSION, vendorApi: DEFAULT_API_VERSION });
 
-function requiredCredential(options: ExampleGatewayOptions, name: 'apiKey' | 'baseUrl'): string {
-  const value: unknown = (options as Partial<ExampleGatewayOptions> | undefined)?.[name];
+function requiredCredential(options: MondayGatewayOptions, name: 'apiKey'): string {
+  const value: unknown = (options as Partial<MondayGatewayOptions> | undefined)?.[name];
   if (typeof value !== 'string' || value.trim() === '') {
     throw new ConfigError(
-      `createExampleGateway requires options.${name}. Embedded instances do not read credentials from the environment.`,
+      `createMondayGateway requires options.${name}. Embedded instances do not read credentials from the environment.`,
     );
   }
   // Key admission (src/key-admission.ts): printable ASCII of 16 characters or more, sharing no piece with any text of
@@ -272,14 +275,14 @@ function requiredCredential(options: ExampleGatewayOptions, name: 'apiKey' | 'ba
 }
 
 /**
- * Create one gateway instance. `apiKey` and `baseUrl` are required and
- * are the only credentials the instance uses; a missing value fails here.
+ * Create one gateway instance. `apiKey` is required and is the only
+ * credential the instance uses; a missing value fails here.
  */
-export function createExampleGateway(options: ExampleGatewayOptions) {
+export function createMondayGateway(options: MondayGatewayOptions) {
   let apiKey: string | undefined;
   let guard: Redactor | undefined;
   // What the host gave, admitted or not: every error is masked against it.
-  const given: unknown = (options as Partial<ExampleGatewayOptions> | undefined)?.apiKey;
+  const given: unknown = (options as Partial<MondayGatewayOptions> | undefined)?.apiKey;
   const secrets = typeof given === 'string' ? [given, given.trim()] : [];
   try {
     // Admission first, before a redactor is built from the key.
@@ -316,17 +319,21 @@ export function createExampleGateway(options: ExampleGatewayOptions) {
   }
 }
 
-function buildGateway(options: ExampleGatewayOptions, apiKey: string) {
-  const baseUrl = requiredCredential(options, 'baseUrl');
+function buildGateway(options: MondayGatewayOptions, apiKey: string) {
+  const given = (options as Partial<MondayGatewayOptions>).baseUrl;
+  if (given !== undefined && (typeof given !== 'string' || given.trim() === '')) {
+    throw new ConfigError('createMondayGateway: options.baseUrl must be a non-empty string when given.');
+  }
+  const baseUrl = given?.trim() ?? DEFAULT_BASE_URL;
   const { policy: hostPolicy, ...clientOptions } = options;
   const policy =
-    hostPolicy === undefined ? undefined : resolveInstancePolicy(hostPolicy, EXAMPLE_TOOLS.map(tool => tool.name));
+    hostPolicy === undefined ? undefined : resolveInstancePolicy(hostPolicy, MONDAY_TOOLS.map(tool => tool.name));
   if (policy === undefined) {
     // In a scope of its own: a gateway created from inside another instance's call (its audit sink or its fetch)
     // validates against the environment, never against that instance's policy.
     runInCallScope({}, () => validateStartupConfig());
   }
-  const client = new ExampleClient({
+  const client = new MondayClient({
     ...clientOptions,
     apiKey,
     baseUrl,
@@ -341,8 +348,8 @@ function buildGateway(options: ExampleGatewayOptions, apiKey: string) {
     runInCallScope({ ...(policy ? { policy } : {}), redactor, ...(actAs ? { actAs } : {}) }, work);
 
   return {
-    /** Tools enabled on this instance (the policy's or EXAMPLE_DISABLED_TOOLS' disabled tools are left out). */
-    tools: underPolicy(() => exampleGatewayTools.filter(tool => !isToolDisabled(tool.name))),
+    /** Tools enabled on this instance (the policy's or MONDAY_DISABLED_TOOLS' disabled tools are left out). */
+    tools: underPolicy(() => mondayGatewayTools.filter(tool => !isToolDisabled(tool.name))),
     callTool(toolName: string, input: GatewayJsonObject = {}, context?: GatewayCallContext): Promise<GatewayToolResult> {
       // The whole result, text and data (keys included, numbers by their string form), with this instance's secrets
       // redacted: upstream data can echo the key, and so can an error. Redacted first, as data and depth-limited, and
@@ -389,7 +396,7 @@ function buildGateway(options: ExampleGatewayOptions, apiKey: string) {
       const tool = name ? findTool(`${TOOL_PREFIX}${stripPrefix(name)}`) : undefined;
       if (!tool) {
         // Redacted before it is cut short: a cut key would no longer match the redactor.
-        const reason = `Unsupported Example gateway tool: ${redactor.redact(String(toolName)).slice(0, 100)}`;
+        const reason = `Unsupported monday.com gateway tool: ${redactor.redact(String(toolName)).slice(0, 100)}`;
         await auditRejectedCall(String(toolName), input, reason, context);
         return errorResult(redactor.redact(reason));
       }
@@ -426,8 +433,8 @@ function actAsRefused(refusal: ActAsRefusal): GatewayToolResult {
   return { ...errorResult(new ActAsRefusedError(refusal).message), actAsRefused: refusal };
 }
 
-/** One gateway instance, as returned by createExampleGateway. */
-export type ExampleGateway = ReturnType<typeof createExampleGateway>;
+/** One gateway instance, as returned by createMondayGateway. */
+export type MondayGateway = ReturnType<typeof createMondayGateway>;
 
 /** The data as it came; callTool redacts it and only then copies it as JSON. */
 function jsonResult(text: string, structuredContent: unknown): GatewayToolResult {

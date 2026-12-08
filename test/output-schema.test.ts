@@ -2,16 +2,15 @@
 // MCP server and in the gateway catalog, and returns its data as structuredContent in that form. An answer that does
 // not fit is never refused: it goes on as text only.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { exampleGatewayTools, exampleToolCatalog } from '../src/gateway.js';
-import { decimalString, isoDate } from '../src/example/invoices.js';
-import { EXAMPLE_TOOLS, mcpToolResult, OUTPUT_NOT_IN_FORM_NOTE } from '../src/tools/example.js';
-import { BASE, connect, gateway, texts } from './helpers.js';
+import { mondayGatewayTools, mondayToolCatalog } from '../src/gateway.js';
+import { MONDAY_TOOLS, mcpToolResult, OUTPUT_NOT_IN_FORM_NOTE } from '../src/tools/monday.js';
+import { boardData, connect, gateway, itemData, texts } from './helpers.js';
 
 const originalEnv = { ...process.env };
 
 beforeEach(() => {
   for (const name of Object.keys(process.env)) {
-    if (name.startsWith('EXAMPLE_')) delete process.env[name];
+    if (name.startsWith('MONDAY_')) delete process.env[name];
   }
 });
 
@@ -19,61 +18,63 @@ afterEach(() => {
   process.env = { ...originalEnv };
 });
 
-const INVOICE = {
-  id: 9001,
-  number: 'F-1042',
-  issueDate: '2026-11-27T00:00:00Z',
-  dueDate: '2026-12-11',
-  currency: 'dkk',
-  total: '12400.5',
-  internalNote: 'not part of the form',
+const ITEM_ANSWER = {
+  items: [
+    {
+      ...itemData('2001', 'Write the launch post', { status: 'Done', done: true, people: ['11'], date: '2026-12-10' }),
+      parent_item: null,
+      subitems: [],
+      updates: [{ id: '3001', text_body: 'Draft is ready', created_at: '2026-12-02T09:00:00Z', creator: { id: '11', name: 'Anna Berg' } }],
+    },
+  ],
 };
-const IN_FORM = { id: '9001', number: 'F-1042', date: '2026-11-27', dueDate: '2026-12-11', currency: 'DKK', total: '12400.50' };
-const ROUTES = { [`GET ${BASE}/invoices/9001`]: { body: INVOICE } };
+const ROUTES = { Item: { body: ITEM_ANSWER }, Board: { body: boardData() } };
 
 describe('the form', () => {
   it('is declared as an object schema on the tools that have one, without format or $schema', () => {
-    const invoice = exampleGatewayTools.find(t => t.name === 'get_invoice')!;
-    expect(invoice.outputSchema?.type).toBe('object');
-    expect(invoice.outputSchema?.additionalProperties).toBe(false);
-    expect(JSON.stringify(invoice.outputSchema)).not.toMatch(/"format"|\$schema/);
-    expect(exampleGatewayTools.find(t => t.name === 'get_item')).not.toHaveProperty('outputSchema');
-    expect(exampleToolCatalog.find(t => t.name === 'get_invoice')?.outputSchema).toEqual(invoice.outputSchema);
+    const item = mondayGatewayTools.find(t => t.name === 'get_item')!;
+    expect(item.outputSchema?.type).toBe('object');
+    expect(item.outputSchema?.additionalProperties).toBe(false);
+    expect(JSON.stringify(item.outputSchema)).not.toMatch(/"format"|\$schema/);
+    expect(mondayGatewayTools.find(t => t.name === 'list_updates')).not.toHaveProperty('outputSchema');
+    expect(mondayToolCatalog.find(t => t.name === 'get_item')?.outputSchema).toEqual(item.outputSchema);
   });
 
   it('has an object root on every tool that declares one', () => {
-    for (const tool of exampleGatewayTools.filter(t => t.outputSchema)) expect(tool.outputSchema?.type, tool.name).toBe('object');
-  });
-
-  it('writes amounts as decimal strings without a float, and dates as ISO dates', () => {
-    expect(decimalString('12400.5')).toBe('12400.50');
-    expect(decimalString('-3')).toBe('-3.00');
-    expect(decimalString(19.9)).toBe('19.90');
-    expect(decimalString(0.1 + 0.2)).toBe('0.30');
-    expect(decimalString(19.999)).toBeNull();
-    expect(decimalString(1e21)).toBeNull();
-    expect(decimalString('1.005')).toBeNull();
-    expect(decimalString('12.400,50')).toBeNull();
-    expect(isoDate('2026-11-27T10:00:00+01:00')).toBe('2026-11-27');
-    expect(isoDate('27.11.2026')).toBeNull();
+    for (const tool of mondayGatewayTools.filter(t => t.outputSchema)) expect(tool.outputSchema?.type, tool.name).toBe('object');
   });
 });
 
 describe('the gateway', () => {
-  it('returns the data in the form as structuredContent and as text', async () => {
+  it('returns an item in the form: typed column values, not raw JSON strings', async () => {
     const { gw } = gateway(ROUTES);
-    const result = await gw.callTool('get_invoice', { invoiceId: '9001' });
+    const result = await gw.callTool('get_item', { itemId: '2001' });
     expect(result.isError).toBeUndefined();
-    expect(result.structuredContent).toEqual(IN_FORM);
-    const tool = EXAMPLE_TOOLS.find(t => t.name === 'example_get_invoice')!;
-    expect(tool.outputSchema!.safeParse(result.structuredContent).success).toBe(true);
-    expect(texts(result)[0]).toContain(JSON.stringify(IN_FORM));
+    const content = result.structuredContent as Record<string, unknown>;
+    const tool = MONDAY_TOOLS.find(t => t.name === 'monday_get_item')!;
+    expect(tool.outputSchema!.safeParse(content).success).toBe(true);
+    expect(content).toMatchObject({ id: '2001', name: 'Write the launch post', group: { id: 'topics' }, board: { id: '1001' } });
+    const columns = content.columns as Array<Record<string, unknown>>;
+    expect(columns.find(c => c.id === 'status')).toMatchObject({ type: 'status', text: 'Done', done: true });
+    expect(columns.find(c => c.id === 'person')).toMatchObject({ type: 'people', ids: ['11'] });
+    expect(columns.find(c => c.id === 'date4')).toMatchObject({ type: 'date', date: '2026-12-10' });
+    expect(columns.find(c => c.id === 'formula')).toMatchObject({ text: '12' });
+    expect(content.updates).toEqual([
+      { id: '3001', text: 'Draft is ready', createdAt: '2026-12-02T09:00:00Z', creator: { id: '11', name: 'Anna Berg' } },
+    ]);
   });
 
-  it('keeps the form for a field the vendor did not give: null, never left out', async () => {
-    const { gw } = gateway({ [`GET ${BASE}/invoices/9002`]: { body: { id: 9002 } } });
-    const result = await gw.callTool('get_invoice', { invoiceId: '9002' });
-    expect(result.structuredContent).toEqual({ id: '9002', number: null, date: null, dueDate: null, currency: null, total: null });
+  it('returns a board with its status labels and which count as done', async () => {
+    const { gw } = gateway(ROUTES);
+    const result = await gw.callTool('get_board', { boardId: '1001' });
+    expect(result.isError).toBeUndefined();
+    const content = result.structuredContent as { columns: Array<{ id: string; labels?: unknown }> };
+    expect(content.columns.find(c => c.id === 'status')?.labels).toEqual([
+      { index: 0, label: 'Working on it', done: false },
+      { index: 1, label: 'Done', done: true },
+      { index: 2, label: 'Stuck', done: false },
+    ]);
+    expect(MONDAY_TOOLS.find(t => t.name === 'monday_get_board')!.outputSchema!.safeParse(content).success).toBe(true);
   });
 });
 
@@ -81,17 +82,16 @@ describe('the MCP server', () => {
   it('lists the form and returns structuredContent the SDK client checks against it', async () => {
     const { mcpClient } = await connect(ROUTES);
     const { tools } = await mcpClient.listTools();
-    expect(tools.find(t => t.name === 'example_get_invoice')?.outputSchema?.type).toBe('object');
-    expect(tools.find(t => t.name === 'example_get_item')?.outputSchema).toBeUndefined();
-    const result = await mcpClient.callTool({ name: 'example_get_invoice', arguments: { invoiceId: '9001' } });
+    expect(tools.find(t => t.name === 'monday_get_item')?.outputSchema?.type).toBe('object');
+    expect(tools.find(t => t.name === 'monday_list_updates')?.outputSchema).toBeUndefined();
+    const result = await mcpClient.callTool({ name: 'monday_get_item', arguments: { itemId: '2001' } });
     expect(result.isError).toBeFalsy();
-    expect(result.structuredContent).toEqual(IN_FORM);
-    expect(texts(result)[0]).toBe(JSON.stringify(IN_FORM));
+    expect((result.structuredContent as { id: string }).id).toBe('2001');
   });
 
   it('passes an answer that does not fit on as text only, never refused', () => {
-    const tool = EXAMPLE_TOOLS.find(t => t.name === 'example_get_invoice')!;
-    const wrong = { ...IN_FORM, total: 12400.5 };
+    const tool = MONDAY_TOOLS.find(t => t.name === 'monday_check_connection')!;
+    const wrong = { user: { id: 1 } };
     const result = mcpToolResult(tool, wrong);
     expect(result).not.toHaveProperty('structuredContent');
     expect(result.isError).toBe(true);
@@ -100,7 +100,7 @@ describe('the MCP server', () => {
   });
 
   it('leaves a tool without a form as it was: text only', () => {
-    const tool = EXAMPLE_TOOLS.find(t => t.name === 'example_get_item')!;
-    expect(mcpToolResult(tool, { id: 'i1' })).not.toHaveProperty('structuredContent');
+    const tool = MONDAY_TOOLS.find(t => t.name === 'monday_list_updates')!;
+    expect(mcpToolResult(tool, { updates: [] })).not.toHaveProperty('structuredContent');
   });
 });

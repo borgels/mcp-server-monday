@@ -60,7 +60,7 @@ const BASE_PATTERNS: readonly RegExp[] = [
   headerPattern('x-api-key'),
   // Any scheme word (Bearer, Basic, Token, ...) followed by the credentials.
   /["']?authorization["']?\s*[:=]\s*["']?(?:[a-z][\w-]*\s+)?[^"',\s}]+/gi,
-  /(apiKey|EXAMPLE_API_KEY|api_key|access_token)["']?\s*[:=]\s*["']?[^"',\s}]+/gi,
+  /(apiKey|MONDAY_API_KEY|api_key|access_token)["']?\s*[:=]\s*["']?[^"',\s}]+/gi,
 ];
 
 /** What redaction and the sink check need of a redactor: a SecretRedactor, or its `forRecords` view. */
@@ -211,12 +211,15 @@ function applyPatterns(value: string, patterns: readonly RegExp[]): string {
   );
 }
 
-/** Our own guidance per HTTP status. Replace or extend with the vendor's documented statuses. */
+/** Our own guidance per HTTP status, from monday.com's documented error statuses. */
 const STATUS_HINTS: Record<number, string> = {
-  401: 'The API key was rejected (invalid or expired). The server operator must renew EXAMPLE_API_KEY.',
-  403: 'The API key has no access to this resource. Retrying will not help.',
-  404: 'The object was not found, or the API key has no access to it. Check the ids.',
-  429: 'The upstream API is throttling requests. Wait and retry later.',
+  400: 'monday.com refused the request as malformed.',
+  401: 'The API token was rejected (invalid, expired or revoked). A new personal API token must be set (MONDAY_API_KEY).',
+  403: "The token's user has no access to this. Retrying will not help.",
+  404: 'monday.com did not find it, or the token has no access to it. Check the ids.',
+  409: 'monday.com refused the change because it conflicts with the board (for example the last group of a board).',
+  429: 'monday.com is limiting requests (minute limit, complexity budget or concurrency). Wait and retry later.',
+  500: 'monday.com failed internally. Retry later.',
 };
 
 /**
@@ -224,7 +227,7 @@ const STATUS_HINTS: Record<number, string> = {
  * Retry-After and the vendor's request id (only in the form such ids have,
  * see requestIdFrom), nothing from the response body: the message is our own.
  */
-export class ExampleHttpError extends Error {
+export class MondayHttpError extends Error {
   readonly status: number;
   readonly url: string;
   /** Seconds to wait, parsed from Retry-After; undefined when absent or malformed. */
@@ -234,7 +237,7 @@ export class ExampleHttpError extends Error {
 
   constructor(input: { status: number; url: string; retryAfter?: string; requestId?: string }) {
     super(httpErrorMessage(input.status, input.retryAfter));
-    this.name = 'ExampleHttpError';
+    this.name = 'MondayHttpError';
     this.status = input.status;
     this.url = describeUrl(input.url);
     const retryMs = parseRetryAfterMs(input.retryAfter);
@@ -317,9 +320,11 @@ export class UpstreamRedirectError extends Error {
  * refused, gives its status and request id.
  */
 export function failureMetadata(error: unknown): FailureMetadata | undefined {
-  if (!(error instanceof ExampleHttpError) && !(error instanceof UpstreamRedirectError)) return undefined;
+  if (!(error instanceof MondayHttpError) && !(error instanceof UpstreamRedirectError) && !(error instanceof MondayGraphqlError)) {
+    return undefined;
+  }
   const status = error.status;
-  if (!Number.isInteger(status) || status < 100 || status > 599) return undefined;
+  if (typeof status !== 'number' || !Number.isInteger(status) || status < 100 || status > 599) return undefined;
   const requestId = vendorRequestId(error.requestId);
   return requestId === undefined ? { httpStatus: status } : { httpStatus: status, requestId };
 }
@@ -328,12 +333,149 @@ export function failureMetadata(error: unknown): FailureMetadata | undefined {
 export function httpErrorMessage(status: number, retryAfter?: string): string {
   const retryMs = parseRetryAfterMs(retryAfter);
   return [
-    `Example API request failed with HTTP ${status}`,
+    `monday.com API request failed with HTTP ${status}`,
     Object.hasOwn(STATUS_HINTS, status) ? STATUS_HINTS[status] : undefined,
     retryMs === undefined ? undefined : `retry-after=${Math.ceil(retryMs / 1000)}s`,
   ]
     .filter(Boolean)
     .join(' | ');
+}
+
+/**
+ * Our own guidance per GraphQL error code, from monday.com's documented error codes
+ * (https://developer.monday.com/api-reference/docs/errors). Only a code on this list is ever shown; any other is
+ * OTHER. monday.com's messages, paths and locations are never kept.
+ */
+const GRAPHQL_CODE_HINTS: Record<string, string> = {
+  ComplexityException: 'The request was too complex for monday.com. Ask for fewer records.',
+  COMPLEXITY_BUDGET_EXHAUSTED: "monday.com's complexity budget for this minute is used up. Wait a minute and retry.",
+  RATE_LIMIT_EXCEEDED: 'monday.com is limiting requests. Wait and retry later.',
+  maxConcurrencyExceeded: 'Too many requests to monday.com at once. Wait a moment and retry.',
+  IP_RATE_LIMIT_EXCEEDED: 'monday.com is limiting requests. Wait and retry later.',
+  DAILY_LIMIT_EXCEEDED: "The account's daily limit of API requests at monday.com is used up. It resets at midnight UTC.",
+  USER_UNAUTHORIZED: "The token's user may not do this in monday.com.",
+  USER_ACCESS_DENIED: "The token's user cannot use the API (inactive, view-only or with an unconfirmed email).",
+  REQUEST_MAX_COMPLEXITY_EXCEEDED: 'The request was too complex for monday.com. Ask for fewer records.',
+  maxComplexityExceeded: 'The request was too complex for monday.com. Ask for fewer records.',
+  RecordInvalidException: "monday.com refused the change: the account's subscription limits do not allow it.",
+  API_VERSION_REQUIRED: 'monday.com asked for an API version.',
+  UserUnauthorizedException: "The token's user may not do this in monday.com.",
+  missingRequiredPermissions: 'The token lacks a permission this request needs.',
+  ResourceNotFoundException: 'monday.com did not find it, or the token has no access to it. Check the ids.',
+  InvalidBoardIdException: 'monday.com does not know that board, or the token has no access to it.',
+  InvalidItemIdException: 'monday.com does not know that item, or the token has no access to it.',
+  InvalidColumnIdException: 'That column is not on the board. Read the board to see its columns.',
+  InvalidGroupIdException: 'That group is not on the board. Read the board to see its groups.',
+  InvalidUserIdException: 'monday.com does not know that user.',
+  InvalidArgumentException: 'monday.com refused a value in the request.',
+  ColumnValueException: 'monday.com refused a column value: it is not in the form the column takes.',
+  CorrectedValueException: 'monday.com refused a column value: it is not in the form the column takes.',
+  ItemNameTooLongException: 'The name is too long for monday.com (at most 255 characters).',
+  ItemsLimitationException: 'The board has reached the number of items monday.com allows.',
+  CreateBoardException: 'monday.com could not create the board (for example an unknown template or workspace).',
+  DeleteLastGroupException: 'monday.com will not remove the last group of a board.',
+  InvalidVersionException: 'monday.com does not know the API version asked for.',
+  ParseError: 'monday.com could not read the request.',
+  API_TEMPORARILY_BLOCKED: 'monday.com has blocked the API for the account for a while. Retry later.',
+  INTERNAL_SERVER_ERROR: 'monday.com failed internally. Retry later.',
+  OTHER: 'monday.com refused the request.',
+};
+
+/**
+ * Codes monday.com gives when it refused a request before carrying any of it out: validation, access and limits.
+ * An internal error, an unreadable answer or any other code does not show that nothing was done.
+ */
+const BEFORE_EXECUTION_CODES: ReadonlySet<string> = new Set([
+  'ComplexityException',
+  'COMPLEXITY_BUDGET_EXHAUSTED',
+  'RATE_LIMIT_EXCEEDED',
+  'maxConcurrencyExceeded',
+  'IP_RATE_LIMIT_EXCEEDED',
+  'DAILY_LIMIT_EXCEEDED',
+  'USER_UNAUTHORIZED',
+  'USER_ACCESS_DENIED',
+  'REQUEST_MAX_COMPLEXITY_EXCEEDED',
+  'maxComplexityExceeded',
+  'RecordInvalidException',
+  'API_VERSION_REQUIRED',
+  'UserUnauthorizedException',
+  'missingRequiredPermissions',
+  'ResourceNotFoundException',
+  'InvalidBoardIdException',
+  'InvalidItemIdException',
+  'InvalidColumnIdException',
+  'InvalidGroupIdException',
+  'InvalidUserIdException',
+  'InvalidArgumentException',
+  'ColumnValueException',
+  'CorrectedValueException',
+  'ItemNameTooLongException',
+  'ItemsLimitationException',
+  'CreateBoardException',
+  'DeleteLastGroupException',
+  'InvalidVersionException',
+  'ParseError',
+  'API_TEMPORARILY_BLOCKED',
+]);
+
+/** Codes after which a read may be sent again: limits monday.com lifts within seconds or a minute. */
+export const RETRYABLE_GRAPHQL_CODES: ReadonlySet<string> = new Set([
+  'COMPLEXITY_BUDGET_EXHAUSTED',
+  'RATE_LIMIT_EXCEEDED',
+  'maxConcurrencyExceeded',
+  'IP_RATE_LIMIT_EXCEEDED',
+]);
+
+/** The code of one GraphQL error entry: extensions.code, else the older top-level error_code, else OTHER. */
+export function graphqlErrorCode(entry: unknown): string {
+  if (!entry || typeof entry !== 'object') return 'OTHER';
+  const { extensions, error_code: legacy } = entry as { extensions?: unknown; error_code?: unknown };
+  const code = extensions && typeof extensions === 'object' ? (extensions as { code?: unknown }).code : undefined;
+  if (typeof code === 'string') return code;
+  return typeof legacy === 'string' ? legacy : 'OTHER';
+}
+
+/**
+ * A GraphQL error answer: only codes from a fixed list (GRAPHQL_CODE_HINTS), never monday.com's messages, paths or
+ * locations. Keeps the HTTP status of the answer that held the errors (often 200) and the request id.
+ */
+export class MondayGraphqlError extends Error {
+  readonly codes: readonly string[];
+  readonly status?: number;
+  readonly requestId?: string;
+  constructor(codes: readonly string[], answered?: { status: number; requestId?: string }) {
+    const known = [...new Set(codes.map(code => (Object.hasOwn(GRAPHQL_CODE_HINTS, code) ? code : 'OTHER')))];
+    const shown = known.length > 0 ? known : ['OTHER'];
+    super(`monday.com API request failed (${shown.join(', ')}). ${shown.map(code => GRAPHQL_CODE_HINTS[code]).join(' ')}`);
+    this.name = 'MondayGraphqlError';
+    this.codes = shown;
+    this.status = answered?.status;
+    this.requestId = vendorRequestId(answered?.requestId);
+  }
+
+  /** Whether every code is one monday.com gives before it carries anything out (see BEFORE_EXECUTION_CODES). */
+  get beforeExecution(): boolean {
+    return this.codes.every(code => BEFORE_EXECUTION_CODES.has(code));
+  }
+}
+
+/** A request this server refused before sending anything: our own text. */
+export class NotSentError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NotSentError';
+  }
+}
+
+/**
+ * Whether an error from a write means monday.com certainly did not make it: refused before sending, GraphQL errors
+ * monday.com gives before it runs anything, or an HTTP 4xx answer (but not a timeout, 408). Anything else (a network
+ * error, a timeout, a 5xx, an answer that could not be read) leaves the outcome unknown.
+ */
+export function certainlyNotMade(error: unknown): boolean {
+  if (error instanceof NotSentError) return true;
+  if (error instanceof MondayGraphqlError) return error.beforeExecution;
+  return error instanceof MondayHttpError && error.status >= 400 && error.status < 500 && error.status !== 408;
 }
 
 export function formatUnknownError(error: unknown, redactor?: Redactor): string {
@@ -407,13 +549,13 @@ export function redactDeep(value: unknown, redactor?: Redactor, depth = 0): unkn
  * fixed text. Never the error's own message.
  */
 export function nestedFailureText(error: unknown): string {
-  if (error instanceof ExampleHttpError) {
-    return `Example API request failed with HTTP ${error.status}`;
+  if (error instanceof MondayHttpError) {
+    return `monday.com API request failed with HTTP ${error.status}`;
   }
   if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
-    return 'Example API request timed out.';
+    return 'monday.com API request timed out.';
   }
-  return 'Example API request failed.';
+  return 'monday.com API request failed.';
 }
 
 /** Keys whose value is a failure context: anything inside that carries an error or a message is a failure. */
@@ -428,8 +570,8 @@ function failureEntry(value: unknown): { status?: number; message: string } {
   const status =
     typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>).status : undefined;
   return typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599
-    ? { status, message: `Example API request failed with HTTP ${status}` }
-    : { message: 'Example API request failed.' };
+    ? { status, message: `monday.com API request failed with HTTP ${status}` }
+    : { message: 'monday.com API request failed.' };
 }
 
 /** A failure list: every element (an object with any fields, a text, a list) becomes a failureEntry. */
@@ -474,8 +616,8 @@ export function nestedFailuresAsStatus(value: unknown, depth = 0, context = fals
   const present = (field: string) => Object.hasOwn(record, field) && record[field] !== null && record[field] !== undefined;
   if (failedStatus || present('error') || (context && FAILURE_FIELDS.some(present))) {
     return failedStatus
-      ? { status, error: `Example API request failed with HTTP ${status}` }
-      : { error: 'Example API request failed.' };
+      ? { status, error: `monday.com API request failed with HTTP ${status}` }
+      : { error: 'monday.com API request failed.' };
   }
   return Object.fromEntries(
     Object.entries(record).map(([key, entry]) => [

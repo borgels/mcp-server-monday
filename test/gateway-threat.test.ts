@@ -2,8 +2,8 @@
 // numbers, an error while reading a successful body, failures reported inside a successful body, and a result too
 // deep to serialise naively. Every result must still be valid JSON.
 import { describe, expect, it, vi } from 'vitest';
-import { createExampleGateway } from '../src/gateway.js';
-import { BASE } from './helpers.js';
+import { createMondayGateway } from '../src/gateway.js';
+import { opName, STANDARD_ROUTES } from './helpers.js';
 
 const KEY = `tenant"a\\kEy-${'Q7'.repeat(10)}-ZZtop-0123456789`;
 const DEEP = 20_000;
@@ -22,27 +22,46 @@ const failingBody = (message: string) =>
     { status: 200, headers: { 'content-type': 'application/json' } },
   );
 
+/**
+ * The upstream. list_teams passes the vendor's team objects on as they come, so each case answers as the one team
+ * of a Teams query, chosen by the case name set before the call; get_item reads a body that fails.
+ */
+let teamCase = '';
+function teamsAnswer(team: unknown) {
+  return json({ data: { teams: [team] } });
+}
 function stub(key: string): typeof fetch {
-  return async input => {
-    const path = (String(input).split('?')[0] ?? '').slice(BASE.length);
-    switch (path) {
-      case '/items/numbers':
-        return json({ echo: Number(key), nested: { n: [Number(key.slice(1, 7)), Number(`${key}9`)] }, ok: true, count: 3 });
-      case '/items/body-fails':
-        // The vendor's text and a piece of the key shorter than six characters.
-        return failingBody(`Vendor diagnostic ${key.slice(0, 5)}`);
-      case '/items/nested':
-        return json({
+  return async (_input, init) => {
+    if (opName(init) === 'Item') {
+      // The vendor's text and a piece of the key shorter than six characters.
+      return failingBody(`Vendor diagnostic ${key.slice(0, 5)}`);
+    }
+    switch (teamCase) {
+      case 'numbers':
+        return teamsAnswer({ echo: Number(key), nested: { n: [Number(key.slice(1, 7)), Number(`${key}9`)] }, ok: true, count: 3 });
+      case 'nested':
+        return teamsAnswer({
           metadata: { status: 401, error: `Vendor diagnostic ${key}` },
           failures: [{ status: 403, error: 'Vendor detail' }, { error: 'Vendor text' }],
+          history: { entries: [], failures: [{ status: 500, error: 'Vendor history detail' }] },
         });
-      case '/items/nested/history':
-        return json({ entries: [], failures: [{ status: 500, error: 'Vendor history detail' }] });
-      case '/items/deep':
-        return new Response(`${'['.repeat(DEEP)}1${']'.repeat(DEEP)}`, { status: 200, headers: { 'content-type': 'application/json' } });
+      case 'deep':
+        return new Response(`{"data":{"teams":${'['.repeat(DEEP)}1${']'.repeat(DEEP)}}}`, {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
       default:
         return json({ message: 'no stub' }, 404);
     }
+  };
+}
+
+/** A fetch answering every list_teams call with `team`, and the standard answers otherwise. */
+function teamFetch(team: unknown): typeof fetch {
+  return async (_input, init) => {
+    if (opName(init) === 'Teams') return teamsAnswer(team);
+    const stubbed = STANDARD_ROUTES[opName(init) ?? ''];
+    return stubbed ? json({ data: stubbed.body }) : json({ message: 'no stub' }, 404);
   };
 }
 
@@ -50,11 +69,12 @@ describe('the threat model, through callTool', () => {
   it('redacts a numeric key in numbers (a piece of it only in records), and the result stays valid JSON', async () => {
     const key = '1234567890123456';
     const records: unknown[] = [];
-    const gw = createExampleGateway({ apiKey: key, baseUrl: BASE, fetchImpl: stub(key), maxAttempts: 1, policy: { audit: r => void records.push(r) } });
-    const result = await gw.callTool('get_item', { itemId: 'numbers' });
+    const gw = createMondayGateway({ apiKey: key, fetchImpl: stub(key), maxAttempts: 1, policy: { audit: r => void records.push(r) } });
+    teamCase = 'numbers';
+    const result = await gw.callTool('list_teams', {});
     expect(result.isError).toBeUndefined();
     // The number that is only a piece of the key is passed on as it came.
-    expect(result.structuredContent).toEqual({ echo: '‹redacted›', nested: { n: [234567, '‹redacted›'] }, ok: true, count: 3 });
+    expect(result.structuredContent).toEqual({ teams: [{ echo: '‹redacted›', nested: { n: [234567, '‹redacted›'] }, ok: true, count: 3 }] });
     const serialised = JSON.stringify(result);
     expect(JSON.parse(serialised)).toEqual(result);
     expect(serialised).not.toContain(key);
@@ -63,10 +83,10 @@ describe('the threat model, through callTool', () => {
 
   it('turns an error while reading a successful body into a fixed text, for the host and the audit', async () => {
     const records: unknown[] = [];
-    const gw = createExampleGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: stub(KEY), maxAttempts: 1, policy: { audit: r => void records.push(r) } });
-    const result = await gw.callTool('get_item', { itemId: 'body-fails' });
+    const gw = createMondayGateway({ apiKey: KEY, fetchImpl: stub(KEY), maxAttempts: 1, policy: { audit: r => void records.push(r) } });
+    const result = await gw.callTool('get_item', { itemId: '2001' });
     expect(result.isError).toBe(true);
-    expect(result.content[0]?.text).toBe('The Example API response could not be read.');
+    expect(result.content[0]?.text).toBe('The monday.com API response could not be read.');
     for (const value of [result, records]) {
       expect(JSON.stringify(value)).not.toContain('Vendor');
       expect(JSON.stringify(value)).not.toContain(JSON.stringify(KEY.slice(0, 5)).slice(1, -1));
@@ -74,21 +94,25 @@ describe('the threat model, through callTool', () => {
   });
 
   it('reduces failures reported inside a successful body to status-only text', async () => {
-    const gw = createExampleGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: stub(KEY), maxAttempts: 1 });
-    const result = await gw.callTool('get_item', { itemId: 'nested', includeHistory: true });
+    const gw = createMondayGateway({ apiKey: KEY, fetchImpl: stub(KEY), maxAttempts: 1 });
+    teamCase = 'nested';
+    const result = await gw.callTool('list_teams', {});
     expect(result.structuredContent).toEqual({
-      item: {
-        metadata: { status: 401, error: 'Example API request failed with HTTP 401' },
-        failures: [{ status: 403, message: 'Example API request failed with HTTP 403' }, { message: 'Example API request failed.' }],
-      },
-      history: { entries: [], failures: [{ status: 500, message: 'Example API request failed with HTTP 500' }] },
+      teams: [
+        {
+          metadata: { status: 401, error: 'monday.com API request failed with HTTP 401' },
+          failures: [{ status: 403, message: 'monday.com API request failed with HTTP 403' }, { message: 'monday.com API request failed.' }],
+          history: { entries: [], failures: [{ status: 500, message: 'monday.com API request failed with HTTP 500' }] },
+        },
+      ],
     });
     expect(JSON.stringify(result)).not.toContain('Vendor');
   });
 
   it('answers a very deep result without exhausting the stack', async () => {
-    const gw = createExampleGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: stub(KEY), maxAttempts: 1, maxResponseBytes: 1_000_000 });
-    const result = await gw.callTool('get_item', { itemId: 'deep' });
+    const gw = createMondayGateway({ apiKey: KEY, fetchImpl: stub(KEY), maxAttempts: 1, maxResponseBytes: 1_000_000 });
+    teamCase = 'deep';
+    const result = await gw.callTool('list_teams', {});
     expect(result.isError).toBeUndefined();
     expect(JSON.stringify(result)).toContain('[nested too deep]');
   });
@@ -103,48 +127,52 @@ describe('round 5 of the threat model, through callTool', () => {
 
   it('refuses a key that overlaps the redaction marker, and redacts one that looks like the old marker', async () => {
     for (const apiKey of ['‹redacted›-0123456789', 'my-redacted-value', 'xx-dacted›-yy']) {
-      expect(() => createExampleGateway({ apiKey, baseUrl: BASE }), apiKey).toThrow(/key was refused/);
+      expect(() => createMondayGateway({ apiKey }), apiKey).toThrow(/key was refused/);
     }
     const LOOKALIKE = '[REDACTED]-0123456789';
     const records: unknown[] = [];
-    const gw = createExampleGateway({
+    const gw = createMondayGateway({
       apiKey: LOOKALIKE,
-      baseUrl: BASE,
       maxAttempts: 1,
-      fetchImpl: async () => json({ echo: LOOKALIKE, [LOOKALIKE]: 1 }),
+      fetchImpl: teamFetch({ echo: LOOKALIKE, [LOOKALIKE]: 1 }),
       policy: { audit: r => void records.push(r) },
     });
-    const result = await gw.callTool('get_item', { itemId: LOOKALIKE }, { caller: LOOKALIKE });
+    const result = await gw.callTool('list_teams', {}, { caller: LOOKALIKE, requestId: LOOKALIKE });
     const text = JSON.stringify([result, records]);
     for (const piece of pieces(LOOKALIKE)) expect(text, piece).not.toContain(piece);
   });
 
-  it('keeps only the status of a failure object, on reads and on create_item', async () => {
+  it('keeps only the status of a failure object in data passed on', async () => {
     const body = {
       metadata: { status: 401, error: 'Vendor diagnostic', message: 'Vendor message', code: 'VENDOR_CODE', detail: { more: 'Vendor' } },
       failures: [{ error: 'Vendor text', hint: 'Vendor hint' }],
     };
-    const gw = createExampleGateway({
+    const gw = createMondayGateway({
       apiKey: KEY,
-      baseUrl: BASE,
       maxAttempts: 1,
-      fetchImpl: async (_input, init) => json(body, init?.method === 'POST' ? 201 : 200),
+      fetchImpl: teamFetch(body),
       policy: { enableWrites: true },
     });
-    for (const result of [await gw.callTool('get_item', { itemId: 'x' }), await gw.callTool('create_item', { name: 'n' })]) {
-      expect(result.isError, JSON.stringify(result.content)).toBeUndefined();
-      expect(result.structuredContent).toEqual({
-        metadata: { status: 401, error: 'Example API request failed with HTTP 401' },
-        failures: [{ message: 'Example API request failed.' }],
-      });
-    }
+    const result = await gw.callTool('list_teams', {});
+    expect(result.isError, JSON.stringify(result.content)).toBeUndefined();
+    expect(result.structuredContent).toEqual({
+      teams: [
+        {
+          metadata: { status: 401, error: 'monday.com API request failed with HTTP 401' },
+          failures: [{ message: 'monday.com API request failed.' }],
+        },
+      ],
+    });
+    // A write passes on only its own small form: nothing of the vendor's beside it.
+    const write = await gw.callTool('create_item', { boardId: '1001', name: 'n' });
+    expect(write.isError).toBeUndefined();
+    expect(JSON.stringify(write)).not.toContain('Vendor');
   });
 
   it('gives our own text when the body of a failed response cannot be read', async () => {
     const records: unknown[] = [];
-    const gw = createExampleGateway({
+    const gw = createMondayGateway({
       apiKey: KEY,
-      baseUrl: BASE,
       maxAttempts: 1,
       fetchImpl: async () =>
         new Response(
@@ -157,9 +185,9 @@ describe('round 5 of the threat model, through callTool', () => {
         ),
       policy: { audit: r => void records.push(r) },
     });
-    const result = await gw.callTool('get_item', { itemId: 'x' });
+    const result = await gw.callTool('get_item', { itemId: '2001' });
     expect(result.isError).toBe(true);
-    expect(result.content[0]?.text).toMatch(/^Example API request failed with HTTP 500/);
+    expect(result.content[0]?.text).toMatch(/^monday.com API request failed with HTTP 500/);
     expect(JSON.stringify([result, records])).not.toContain('Vendor');
   });
 
@@ -170,18 +198,17 @@ describe('round 5 of the threat model, through callTool', () => {
       return true;
     });
     try {
-      const gw = createExampleGateway({
+      const gw = createMondayGateway({
         apiKey: KEY,
-        baseUrl: BASE,
-        maxAttempts: 1,
-        fetchImpl: async () => json({ name: 'ok' }),
+          maxAttempts: 1,
+        fetchImpl: teamFetch({ name: 'ok' }),
         policy: {
           audit: () => {
             throw new Error(`sink failed for ${KEY}`);
           },
         },
       });
-      const result = await gw.callTool('get_item', { itemId: 'x' });
+      const result = await gw.callTool('list_teams', {});
       expect(result.isError).toBeUndefined();
     } finally {
       spy.mockRestore();
@@ -200,10 +227,10 @@ describe('round 6 of the threat model', () => {
   }
 
   it('refuses keys that collide with our own texts, without repeating them', () => {
-    for (const apiKey of ['[nested too deep]-0123456789', 'example-mcp-0123456789', 'EXAMPLE_BASE_URL-0123456789']) {
+    for (const apiKey of ['[nested too deep]-0123456789', 'monday-mcp-0123456789', 'MONDAY_BASE_URL-0123456789']) {
       let message = '';
       try {
-        createExampleGateway({ apiKey, baseUrl: BASE });
+        createMondayGateway({ apiKey });
       } catch (error) {
         message = (error as Error).message;
       }
@@ -216,7 +243,7 @@ describe('round 6 of the threat model', () => {
     const HOSTLIKE = 'qz7hn4vb8lw2jx6pz9';
     let message = '';
     try {
-      createExampleGateway({ apiKey: HOSTLIKE, baseUrl: `https://${HOSTLIKE}.vendor.invalid/x?y=${HOSTLIKE}`, policy: {} });
+      createMondayGateway({ apiKey: HOSTLIKE, baseUrl: `https://${HOSTLIKE}.vendor.invalid/x?y=${HOSTLIKE}`, policy: {} });
     } catch (error) {
       message = (error as Error).message;
     }
@@ -225,37 +252,38 @@ describe('round 6 of the threat model', () => {
   });
 
   it('reduces failures without an error field, by status or in a failure context', async () => {
-    const gw = createExampleGateway({
+    const gw = createMondayGateway({
       apiKey: KEY,
-      baseUrl: BASE,
       maxAttempts: 1,
-      fetchImpl: async () =>
-        json({
-          failures: [{ status: 403, message: 'Vendor diagnostic' }],
-          metadata: { status: 401, error: null, message: 'Vendor diagnostic' },
-          errors: [{ message: 'Vendor diagnostic' }],
-          rows: [{ status: 200, message: 'kept' }],
-        }),
+      fetchImpl: teamFetch({
+        failures: [{ status: 403, message: 'Vendor diagnostic' }],
+        metadata: { status: 401, error: null, message: 'Vendor diagnostic' },
+        errors: [{ message: 'Vendor diagnostic' }],
+        rows: [{ status: 200, message: 'kept' }],
+      }),
     });
-    const result = await gw.callTool('get_item', { itemId: 'x' });
+    const result = await gw.callTool('list_teams', {});
     expect(result.structuredContent).toEqual({
-      failures: [{ status: 403, message: 'Example API request failed with HTTP 403' }],
-      metadata: { status: 401, error: 'Example API request failed with HTTP 401' },
-      errors: [{ message: 'Example API request failed.' }],
-      rows: [{ status: 200, message: 'kept' }],
+      teams: [
+        {
+          failures: [{ status: 403, message: 'monday.com API request failed with HTTP 403' }],
+          metadata: { status: 401, error: 'monday.com API request failed with HTTP 401' },
+          errors: [{ message: 'monday.com API request failed.' }],
+          rows: [{ status: 200, message: 'kept' }],
+        },
+      ],
     });
   });
 
   it('names a network error code only from the fixed list', async () => {
-    const gw = createExampleGateway({
+    const gw = createMondayGateway({
       apiKey: KEY,
-      baseUrl: BASE,
       maxAttempts: 1,
       fetchImpl: async () => {
         throw new TypeError('fetch failed', { cause: Object.assign(new Error('x'), { code: 'VENDOR_DIAGNOSTIC' }) });
       },
     });
-    const result = await gw.callTool('get_item', { itemId: 'x' });
+    const result = await gw.callTool('get_item', { itemId: '2001' });
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).not.toContain('VENDOR_DIAGNOSTIC');
   });
