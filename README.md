@@ -76,11 +76,11 @@ The change tools take column values keyed by column id, or by a column title onl
 
 Requires Node.js 22 or later and a monday.com API token: in monday.com, open your profile picture, then **Developers**, then **API token** (admins and members can use the API; viewers and guests cannot). The token has the rights of its user in monday.com.
 
-Install a release from GitHub (the package is not on npm). Each release on the [releases page](https://github.com/borgels/mcp-server-monday/releases) has the package attached as `borgels-mcp-server-monday-<version>.tgz`; install the one you want:
+Install a release from GitHub (the package is not on npm). Each release on the [releases page](https://github.com/borgels/mcp-server-monday/releases) has the package attached as `mcp-server-monday-<version>.tgz`; install the one you want:
 
 ```bash
 VERSION=0.2.0   # the release you want
-npm install -g "https://github.com/borgels/mcp-server-monday/releases/download/v$VERSION/borgels-mcp-server-monday-$VERSION.tgz"
+npm install -g "https://github.com/borgels/mcp-server-monday/releases/download/v$VERSION/mcp-server-monday-$VERSION.tgz"
 ```
 
 This puts the command `mcp-server-monday` on your path. Or build from source:

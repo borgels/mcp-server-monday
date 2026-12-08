@@ -83,6 +83,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/package"
           npm pack --pack-destination "$RUNNER_TEMP/package"
+          # Attached under the command's name, without the scope: mcp-server-monday-<version>.tgz.
+          version="$(node -p "require('./package.json').version")"
+          mv "$RUNNER_TEMP"/package/*.tgz "$RUNNER_TEMP/package/mcp-server-monday-$version.tgz"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
