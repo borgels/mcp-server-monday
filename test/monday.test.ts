@@ -6,6 +6,7 @@ import { READ_QUERIES } from '../src/monday/documents.js';
 import { DAILY_LIMIT_REFUSED, MondayClient, nextMidnightUtc } from '../src/monday/client.js';
 import { columnJson, columnValuesJson, findColumn, statusLabels, toColumn, type BoardColumn } from '../src/monday/values.js';
 import {
+  STATUS_SETTINGS,
   boardData,
   COLUMNS,
   columnsData,
@@ -232,23 +233,79 @@ describe('board_summary', () => {
 });
 
 describe('my_items', () => {
-  it('finds the items the person is on in any people column, leaving out what is done', async () => {
+  const SUB_COLUMNS = [
+    { id: 'name', title: 'Name', type: 'name', settings: {} },
+    { id: 'status', title: 'Status', type: 'status', settings: STATUS_SETTINGS },
+    { id: 'owner', title: 'Owner', type: 'people', settings: {} },
+    { id: 'timeline', title: 'Timeline', type: 'timeline', settings: {} },
+  ];
+  const withSubitems = () => {
+    const data = boardData();
+    const board = data.boards[0]!;
+    return { boards: [{ ...board, columns: [...board.columns, { id: 'subitems', title: 'Subitems', type: 'subtasks', settings: { boardIds: [1002] } }] }] };
+  };
+  const subitem = {
+    id: '2101',
+    name: 'Write the copy',
+    state: 'active',
+    url: null,
+    created_at: null,
+    updated_at: null,
+    group: { id: 'topics', title: 'Subitems' },
+    board: { id: '1002', name: 'Subitems of Website relaunch' },
+    column_values: [
+      { id: 'owner', type: 'people', text: 'Mette', value: null, column: { title: 'Owner' }, persons_and_teams: [{ id: '41', kind: 'person' }] },
+      { id: 'timeline', type: 'timeline', text: '', value: null, column: { title: 'Timeline' }, from: '2026-12-01', to: '2026-12-10' },
+    ],
+    parent_item: { id: '2001', name: 'Open task' },
+  };
+
+  it('finds the items and subitems the person is on in any people column, leaving out what is done', async () => {
     const { gw, fetchImpl } = gateway({
       UserByEmail: { body: { users: [{ id: '41', email: 'mette@example-co.test', status: 'ACTIVE', is_guest: false, is_view_only: false }] } },
-      Board: { body: boardData() },
-      ItemsPage: {
+      Board: { body: withSubitems() },
+      BoardColumns: { body: { boards: [{ id: '1002', columns: SUB_COLUMNS }] } },
+      MyItemsPage: {
         body: itemsPageData([
-          itemData('2001', 'Open task', { people: ['41'] }),
-          itemData('2002', 'Finished task', { people: ['41'], status: 'Done', done: true }),
+          { ...itemData('2001', 'Open task', { people: ['41'], date: '2026-12-12' }), parent_item: null },
+          { ...itemData('2002', 'Finished task', { people: ['41'], status: 'Done', done: true }), parent_item: null },
         ]),
       },
     });
+    // The subitem board answers with the subitem, the main board with its items.
+    fetchImpl.mockImplementation(async (_input, init) => {
+      const op = opName(init);
+      const v = vars(init);
+      const body =
+        op === 'MyItemsPage' && (v.ids as string[])[0] === '1002'
+          ? { data: itemsPageData([subitem]) }
+          : op === 'MyItemsPage'
+            ? { data: itemsPageData([
+                { ...itemData('2001', 'Open task', { people: ['41'], date: '2026-12-12' }), parent_item: null },
+                { ...itemData('2002', 'Finished task', { people: ['41'], status: 'Done', done: true }), parent_item: null },
+              ]) }
+            : op === 'UserByEmail'
+              ? { data: { users: [{ id: '41', email: 'mette@example-co.test', status: 'ACTIVE', is_guest: false, is_view_only: false }] } }
+              : op === 'Board'
+                ? { data: withSubitems() }
+                : { data: { boards: [{ id: '1002', columns: SUB_COLUMNS }] } };
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
     const result = await gw.callTool('my_items', { boardIds: ['1001'] }, { actAs: { email: 'mette@example-co.test' } });
-    expect(result.isError).toBeUndefined();
-    expect(result.structuredContent).toMatchObject({ personId: '41', boards: [{ id: '1001', items: [{ id: '2001' }], more: false }] });
-    expect((result.structuredContent as { boards: Array<{ items: unknown[] }> }).boards[0]?.items).toHaveLength(1);
-    const sent = vars(fetchImpl.mock.calls.find(([, init]) => opName(init) === 'ItemsPage')?.[1]);
-    expect(sent.queryParams).toEqual({ operator: 'or', rules: [{ column_id: 'person', compare_value: ['person-41'], operator: 'any_of' }] });
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    const data = result.structuredContent as { personId: string; complete: boolean; boards: Array<{ id: string; subitemsOf: string | null; items: Array<{ id: string; due: string | null; parentItem: unknown }> }> };
+    expect(data).toMatchObject({ personId: '41', complete: true });
+    expect(data.boards.map(board => [board.id, board.subitemsOf, board.items.map(item => [item.id, item.due])])).toEqual([
+      ['1001', null, [['2001', '2026-12-12']]],
+      ['1002', '1001', [['2101', '2026-12-10']]],
+    ]);
+    expect(data.boards[1]?.items[0]?.parentItem).toEqual({ id: '2001', name: 'Open task' });
+    const pages = fetchImpl.mock.calls.filter(([, init]) => opName(init) === 'MyItemsPage').map(([, init]) => vars(init));
+    expect(pages.map(v => v.queryParams)).toEqual([
+      { operator: 'or', rules: [{ column_id: 'person', compare_value: ['person-41'], operator: 'any_of' }] },
+      { operator: 'or', rules: [{ column_id: 'owner', compare_value: ['person-41'], operator: 'any_of' }] },
+    ]);
+    expect(fetchImpl.mock.calls.map(([, init]) => opName(init))).toEqual(['UserByEmail', 'Board', 'BoardColumns', 'MyItemsPage', 'MyItemsPage']);
   });
 
   it('refuses a person who is not an active user of the account', async () => {
@@ -488,6 +545,6 @@ describe('search_capabilities', () => {
     const result = await gw.callTool('search_capabilities', { query: 'zzzz', limit: 50 });
     const data = result.structuredContent as { note?: string; tools: unknown[] };
     expect(data.note).toBeDefined();
-    expect(data.tools.length).toBe(30);
+    expect(data.tools.length).toBe(34);
   });
 });

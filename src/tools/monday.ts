@@ -39,14 +39,13 @@ import {
   listUsers,
   listWorkspaces,
   moveItemToGroup,
-  MY_ITEMS_MAX_BOARDS,
-  myItems,
   notifyUser,
   setStatus,
   SUMMARY_MAX_ITEMS,
   updateItem,
   updateItems,
 } from '../monday/items.js';
+import { deadlines, MAX_BOARDS, MAX_REQUESTS, myItems, searchItems, timeReport, workload } from '../monday/across.js';
 import { columnOutputShape, isIsoDate, itemOutputShape, itemSchema, valuesSchema } from '../monday/values.js';
 import type { FunctionId } from '../functions.js';
 import { batchChangedNothing, batchItems, batchOutputShape, batchSummary, type BatchOutcome } from '../batch.js';
@@ -284,12 +283,98 @@ const summaryOutputShape = {
   ),
 };
 
+const completeField = z
+  .boolean()
+  .describe(`False when not everything was read: a board had more items than one page, or the ${MAX_REQUESTS} requests one call may make were used.`);
+
 const myItemsOutputShape = {
   personId: z.string(),
+  complete: completeField,
   boards: z.array(
-    z.strictObject({ id: z.string(), name: z.string().nullable(), items: z.array(itemSchema), more: z.boolean() }),
+    z.strictObject({
+      id: z.string(),
+      name: z.string().nullable(),
+      subitemsOf: z.string().nullable().describe('For a subitem board: the board its items are subitems on.'),
+      items: z.array(
+        z.strictObject({
+          ...itemOutputShape,
+          parentItem: ref.nullable().describe('For a subitem: the item it is a subitem of.'),
+          due: z.string().nullable().describe('The earliest day in a date or timeline column (a timeline by its last day).'),
+        }),
+      ),
+      more: z.boolean(),
+    }),
   ),
 };
+
+const weekShape = z.strictObject({ from: z.string(), to: z.string() });
+
+const workloadOutputShape = {
+  today: z.string(),
+  week: weekShape.describe('Monday to Sunday of the week of today.'),
+  boardsRead: z.number(),
+  complete: completeField,
+  unassigned: z.number().describe('Open items with no one on them.'),
+  people: z.array(
+    z.strictObject({
+      userId: z.string(),
+      name: z.string().nullable(),
+      open: z.number().describe('Open items (not done) the person is on.'),
+      overdue: z.number().describe('Of those, past their date.'),
+      dueThisWeek: z.number().describe('Of those, due this week (not yet past).'),
+      boards: z.number().describe('Boards the open items are on.'),
+    }),
+  ),
+};
+
+const deadlinesOutputShape = {
+  from: z.string(),
+  to: z.string(),
+  boardsRead: z.number(),
+  complete: completeField,
+  count: z.number(),
+  deadlines: z.array(
+    z.strictObject({
+      itemId: z.string(),
+      name: z.string(),
+      board: ref,
+      group: z.string().nullable(),
+      column: z.string().describe('The date or timeline column the day is from.'),
+      due: z.string(),
+      status: z.string().nullable(),
+      people: z.array(z.string()).describe('User ids on the item.'),
+      url: z.string().nullable(),
+    }),
+  ),
+};
+
+const searchOutputShape = {
+  query: z.string(),
+  boardsRead: z.number(),
+  complete: completeField,
+  boards: z.array(z.strictObject({ id: z.string(), name: z.string().nullable(), items: z.array(itemSchema), more: z.boolean() })),
+};
+
+const timeOutputShape = {
+  from: z.string().nullable(),
+  to: z.string().nullable(),
+  boardsRead: z.number(),
+  complete: completeField,
+  totalSeconds: z.number(),
+  totalHours: z.number(),
+  people: z.array(z.strictObject({ userId: z.string(), name: z.string().nullable(), seconds: z.number(), hours: z.number() })),
+  boards: z.array(z.strictObject({ id: z.string(), name: z.string().nullable(), seconds: z.number(), hours: z.number() })),
+  items: z.array(
+    z.strictObject({ itemId: z.string(), name: z.string(), boardId: z.string(), seconds: z.number(), running: z.boolean(), hours: z.number() }),
+  ),
+};
+
+const boardIdsInput = z
+  .array(numericId('Board id.'))
+  .min(1)
+  .max(MAX_BOARDS)
+  .optional()
+  .describe(`The boards to look in (at most ${MAX_BOARDS}); the ${MAX_BOARDS} most recently used when left out.`);
 
 const COLUMN_TYPES = [
   'text',
@@ -406,7 +491,7 @@ export const MONDAY_TOOLS: ToolDefinition[] = [
     name: 'monday_list_items',
     title: 'List items',
     description:
-      'Items on a board with their column values, filtered by group, name, people, status labels and a date range, a page at a time. With more people, status or date columns on the board, name the column. For the next page give only cursor.',
+      'Items on a board with their column values, filtered by group, name, people, status labels and a date range (a date or timeline column), a page at a time. With more people, status or date columns on the board, name the column. For the next page give only cursor.',
     inputShape: {
       boardId: numericId('Board id. Leave out with cursor.').optional(),
       cursor: z
@@ -429,7 +514,9 @@ export const MONDAY_TOOLS: ToolDefinition[] = [
       statusColumnId: columnKey.optional().describe('The status column for status (needed when the board has more than one).'),
       dueFrom: dateSchema.optional().describe('First day of a date range in the date column.'),
       dueTo: dateSchema.optional().describe('Last day of a date range in the date column.'),
-      dateColumnId: columnKey.optional().describe('The date column for dueFrom and dueTo (needed when the board has more than one).'),
+      dateColumnId: columnKey
+        .optional()
+        .describe('The date or timeline column for dueFrom and dueTo (needed when the board has more than one); a timeline by its last day.'),
       limit: limitSchema(500, 50),
     },
     outputShape: itemsPageOutputShape,
@@ -465,19 +552,93 @@ export const MONDAY_TOOLS: ToolDefinition[] = [
   defineTool({
     name: 'monday_my_items',
     title: 'My items',
-    description: `The items the person is assigned to in a people column, on the boards given or the ${MY_ITEMS_MAX_BOARDS} most recently used. Items whose status counts as done are left out unless includeDone.`,
+    description: `The items the person is on in a people column, across the boards given or the ${MAX_BOARDS} most recently used, and the subitems the person is on in those boards (with the item each is under). Each has its earliest date or timeline day as due. Done items are left out unless includeDone.`,
     inputShape: {
-      boardIds: z.array(numericId('Board id.')).min(1).max(MY_ITEMS_MAX_BOARDS).optional(),
+      boardIds: boardIdsInput,
       includeDone: z.boolean().optional(),
+      includeSubitems: z.boolean().optional().describe('Also subitems (default true).'),
       limit: limitSchema(500, 100),
     },
     outputShape: myItemsOutputShape,
     annotations: READ_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Listed my items.',
-    upstream: [read('me'), read('userByEmail'), read('boards'), read('board'), read('itemsPage')],
+    upstream: [read('me'), read('userByEmail'), read('boards'), read('board'), read('boardColumns'), read('myItemsPage')],
     functions: [],
     handler: async (client, input) => myItems(client, input),
+  }),
+  defineTool({
+    name: 'monday_workload',
+    title: 'Workload per person',
+    description: `Per person, across the boards given or the ${MAX_BOARDS} most recently used: open items, how many are past their date and how many are due this week, and on how many boards. For who has too much, or who can take more.`,
+    inputShape: {
+      boardIds: boardIdsInput,
+      userIds: z.array(numericId('User id.')).min(1).max(50).optional().describe('Only these people.'),
+    },
+    outputShape: workloadOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Counted workload per person.',
+    upstream: [read('boards'), read('board'), read('itemsPage'), read('usersByIds')],
+    functions: [],
+    handler: async (client, input) => workload(client, input),
+  }),
+  defineTool({
+    name: 'monday_deadlines',
+    title: 'Deadlines in a period',
+    description: `The items due in a period (default this week, Monday to Sunday) across the boards given or the ${MAX_BOARDS} most recently used, by every date and timeline column (a timeline by its last day), earliest first. Done items are left out unless includeDone.`,
+    inputShape: {
+      boardIds: boardIdsInput,
+      from: dateSchema.optional().describe('First day (default Monday this week).'),
+      to: dateSchema.optional().describe('Last day (default Sunday this week).'),
+      assignedTo: z.array(numericId('User id.')).min(1).max(50).optional().describe('Only items these people are on.'),
+      includeDone: z.boolean().optional(),
+    },
+    outputShape: deadlinesOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Listed deadlines.',
+    upstream: [read('boards'), read('board'), read('itemsPage')],
+    functions: [],
+    check: input =>
+      input.from !== undefined && input.to !== undefined && String(input.to) < String(input.from) ? 'to is before from.' : undefined,
+    handler: async (client, input) => deadlines(client, input),
+  }),
+  defineTool({
+    name: 'monday_search_items',
+    title: 'Search items across boards',
+    description: `Items whose name holds the words, across the boards given or the ${MAX_BOARDS} most recently used, with their column values.`,
+    inputShape: {
+      query: z.string().trim().min(1).max(200).describe('Words in the item name.'),
+      boardIds: boardIdsInput,
+      limit: limitSchema(100, 25).describe('Items per board (default 25, at most 100).'),
+    },
+    outputShape: searchOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Searched items.',
+    upstream: [read('boards'), read('board'), read('itemsPage')],
+    functions: [],
+    handler: async (client, input) => searchItems(client, input),
+  }),
+  defineTool({
+    name: 'monday_time_report',
+    title: 'Time report',
+    description: `Time tracked in the time tracking columns of the boards given or the ${MAX_BOARDS} most recently used: per person (who started each session), per board and per item, in seconds and hours. With from and to only the time inside those days (UTC); a running timer counts up to now. Reads only.`,
+    inputShape: {
+      boardIds: boardIdsInput,
+      from: dateSchema.optional().describe('First day (UTC).'),
+      to: dateSchema.optional().describe('Last day (UTC).'),
+    },
+    outputShape: timeOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Made a time report.',
+    upstream: [read('boards'), read('board'), read('timeItemsPage'), read('usersByIds')],
+    functions: [],
+    check: input =>
+      input.from !== undefined && input.to !== undefined && String(input.to) < String(input.from) ? 'to is before from.' : undefined,
+    handler: async (client, input) => timeReport(client, input),
   }),
   defineTool({
     name: 'monday_board_summary',
