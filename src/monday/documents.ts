@@ -33,7 +33,7 @@ export const READ_QUERIES = Object.freeze({
   me: `query Me {
   me { id name email account { id name slug } }
 }`,
-  userByEmail: `query UserByEmail($emails: [String]) {
+  userByEmail: `query UserByEmail($emails: [String!]) {
   users(emails: $emails, limit: 5) { id email status }
 }`,
   workspaces: `query Workspaces($limit: Int!, $page: Int!) {
@@ -87,7 +87,7 @@ export const READ_QUERIES = Object.freeze({
     }
   }
 }`,
-  users: `query Users($limit: Int!, $page: Int!, $name: String, $emails: [String]) {
+  users: `query Users($limit: Int!, $page: Int!, $name: String, $emails: [String!]) {
   users(limit: $limit, page: $page, name: $name, emails: $emails) {
     id name email title status teams { id name }
   }

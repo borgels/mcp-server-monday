@@ -2,6 +2,7 @@
 // status and assignment. Answers are in the documented form, with invented data.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { activityTime, boardSummary } from '../src/monday/items.js';
+import { READ_QUERIES } from '../src/monday/documents.js';
 import { columnJson, columnValuesJson, findColumn, statusLabels, toColumn, type BoardColumn } from '../src/monday/values.js';
 import { boardData, COLUMNS, columnsData, gateway, itemData, itemsPageData, makeClient, ME, opName, stubFetch, texts, vars } from './helpers.js';
 
@@ -150,7 +151,7 @@ describe('list_items', () => {
         operator: 'and',
         rules: [
           { column_id: 'group', compare_value: ['topics'], operator: 'any_of' },
-          { column_id: 'name', compare_value: 'launch', operator: 'contains_text' },
+          { column_id: 'name', compare_value: ['launch'], operator: 'contains_text' },
           { column_id: 'person', compare_value: ['person-11', 'person-12'], operator: 'any_of' },
           { column_id: 'status', compare_value: [1, 2], operator: 'any_of' },
           { column_id: 'date4', compare_value: ['2026-12-01', '2026-12-31'], operator: 'between' },
@@ -274,6 +275,33 @@ describe('set_status and assign_item', () => {
     }
   });
 
+  it('keeps a team on the column a team, also when a user has the same id', async () => {
+    const item = itemData('2001', 'n', { people: ['12'] }) as { column_values: Array<Record<string, unknown>> };
+    const withTeam = {
+      ...item,
+      column_values: item.column_values.map(value =>
+        value.id === 'person' ? { ...value, persons_and_teams: [{ id: '12', kind: 'person' }, { id: '13', kind: 'team' }] } : value,
+      ),
+    };
+    const routes = { ...ROUTES, Item: { body: { items: [{ ...withTeam, parent_item: null, subitems: [], updates: [] }] } } };
+    const cases: Array<[string, Array<string | number>, unknown]> = [
+      ['add', [14], { person: { personsAndTeams: [{ id: 12, kind: 'person' }, { id: 13, kind: 'team' }, { id: 14, kind: 'person' }] } }],
+      ['remove', [13], { person: { personsAndTeams: [{ id: 12, kind: 'person' }, { id: 13, kind: 'team' }] } }],
+      ['remove', [12], { person: { personsAndTeams: [{ id: 13, kind: 'team' }] } }],
+    ];
+    for (const [mode, userIds, expected] of cases) {
+      const { gw, fetchImpl } = gateway(routes);
+      const result = await gw.callTool('assign_item', { itemId: '2001', userIds, mode });
+      expect(result.isError, `${mode} ${texts(result).join(' ')}`).toBeUndefined();
+      expect(JSON.parse(String(vars(fetchImpl.mock.calls.at(-1)?.[1]).values)), `${mode} ${userIds}`).toEqual(expected);
+    }
+  });
+
+  it('declares the emails of a user lookup as non-null strings, as monday.com 2026-10 requires', () => {
+    expect(READ_QUERIES.userByEmail).toContain('$emails: [String!]');
+    expect(READ_QUERIES.users).toContain('$emails: [String!]');
+  });
+
   it('asks which column when the board has two of the kind', async () => {
     const twoStatus = [...COLUMNS, { id: 'status_2', title: 'Approval', type: 'status', settings: { labels: { '0': 'Yes' } } }];
     const { gw, fetchImpl } = gateway({ ...ROUTES, BoardColumns: { body: { boards: [{ id: '1001', columns: twoStatus }] } } });
@@ -307,5 +335,25 @@ describe('other changes', () => {
     expect(result.isError).toBe(true);
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(gw.tools.find(tool => tool.name === 'delete_item')?.riskLevel).toBe('destructive');
+  });
+});
+
+describe('search_capabilities', () => {
+  it('finds the tools a word fits, best first, and calls nothing at monday.com', async () => {
+    const { gw, fetchImpl } = gateway();
+    const result = await gw.callTool('search_capabilities', { query: 'status' });
+    expect(result.isError).toBeUndefined();
+    const tools = (result.structuredContent as { tools: Array<{ name: string }> }).tools.map(t => t.name);
+    expect(tools[0]).toBe('monday_set_status');
+    expect(tools).not.toContain('monday_search_capabilities');
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('lists every tool when nothing fits', async () => {
+    const { gw } = gateway();
+    const result = await gw.callTool('search_capabilities', { query: 'zzzz', limit: 50 });
+    const data = result.structuredContent as { note?: string; tools: unknown[] };
+    expect(data.note).toBeDefined();
+    expect(data.tools.length).toBe(30);
   });
 });

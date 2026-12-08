@@ -67,6 +67,8 @@ export const DEFAULT_BASE_URL = 'https://api.monday.com';
 /** The API version this server is written against (monday.com versions are YYYY-MM, four a year). */
 export const DEFAULT_API_VERSION = '2026-10';
 const API_VERSION_PATTERN = /^20\d\d-(01|04|07|10)$/;
+/** The oldest API version the documents work with. */
+const MIN_API_VERSION = '2026-07';
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 const MAX_RESPONSE_BYTES_LIMIT = 100 * 1024 * 1024;
@@ -184,8 +186,9 @@ export class MondayClient implements UpstreamClient {
       );
     }
     const apiVersion = options.apiVersion ?? readEnvString('MONDAY_API_VERSION', credentialEnv) ?? DEFAULT_API_VERSION;
-    if (!API_VERSION_PATTERN.test(apiVersion)) {
-      throw new ConfigError('MONDAY_API_VERSION must be a monday.com API version written YYYY-MM (01, 04, 07 or 10).');
+    // The documents use fields from 2026-07 (a user's status), so an older version is refused.
+    if (!API_VERSION_PATTERN.test(apiVersion) || apiVersion < MIN_API_VERSION) {
+      throw new ConfigError('MONDAY_API_VERSION must be a monday.com API version written YYYY-MM (01, 04, 07 or 10), 2026-07 or later.');
     }
     this.apiVersion = apiVersion;
     this.fetchImpl = options.fetchImpl ?? fetch;

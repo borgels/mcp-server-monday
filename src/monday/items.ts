@@ -59,7 +59,7 @@ export async function personId(client: UpstreamClient): Promise<string> {
     user =>
       typeof user.email === 'string' &&
       user.email.trim().toLowerCase() === actAs.email &&
-      (user.status === undefined || user.status === null || user.status === 'ACTIVE'),
+      user.status === 'ACTIVE',
   );
   const id = matches.length === 1 ? idOf(matches[0]?.id) : null;
   if (id === null) throw new ActAsRefusedError('no_user');
@@ -133,7 +133,7 @@ const DATE_TYPES = ['date'];
 function userIdOf(entry: string | number, me: () => string, field: string): string {
   const text = String(entry).trim();
   const id = text.toLowerCase() === 'me' ? me() : text;
-  if (!/^\d{1,19}$/.test(id)) throw new NotSentError(`Refused: ${field} takes user ids (numbers) or "me"; nothing was sent.`);
+  if (!/^\d{1,15}$/.test(id)) throw new NotSentError(`Refused: ${field} takes user ids (numbers) or "me"; nothing was sent.`);
   return id;
 }
 
@@ -243,7 +243,7 @@ export async function listItems(client: UpstreamClient, input: ListItemsInput) {
   }
   const rules: Data[] = [];
   if (input.groupId) rules.push({ column_id: 'group', compare_value: [input.groupId], operator: 'any_of' });
-  if (input.search) rules.push({ column_id: 'name', compare_value: input.search, operator: 'contains_text' });
+  if (input.search) rules.push({ column_id: 'name', compare_value: [input.search], operator: 'contains_text' });
   const needsColumns =
     input.assignedTo !== undefined || input.status !== undefined || input.dueFrom !== undefined || input.dueTo !== undefined;
   if (needsColumns) {
@@ -619,6 +619,18 @@ export async function setStatus(client: UpstreamClient, input: { itemId: string;
   return { item: slim(data.change_multiple_column_values), columnId: column.id, label: found.label };
 }
 
+/** The people and teams on an item's people column, as monday.com gave them (kind kept). */
+function currentPeople(item: Data | undefined, columnId: string): Array<{ id: string; kind: 'person' | 'team' }> {
+  const values = Array.isArray(item?.column_values) ? item.column_values.map(obj) : [];
+  const value = values.find(entry => idOf(entry.id) === columnId);
+  const list = Array.isArray(value?.persons_and_teams) ? value.persons_and_teams.map(obj) : [];
+  return list.flatMap(entry => {
+    const id = idOf(entry.id);
+    if (id === null || !/^\d{1,15}$/.test(id)) return [];
+    return [{ id, kind: entry.kind === 'team' ? ('team' as const) : ('person' as const) }];
+  });
+}
+
 export async function assignItem(
   client: UpstreamClient,
   input: { itemId: string; userIds: Array<string | number>; columnId?: string; mode?: 'replace' | 'add' | 'remove' },
@@ -630,20 +642,27 @@ export async function assignItem(
   const me = await meFor(client, person, wantsMe(input.userIds));
   const given = input.userIds.map(entry => userIdOf(entry, me, 'userIds'));
   const mode = input.mode ?? 'add';
-  let ids = given;
+  // Who is on the column now, people and teams apart: a team stays a team (only people are added or taken off).
+  let entries: Array<{ id: string; kind: 'person' | 'team' }> = given.map(id => ({ id, kind: 'person' as const }));
   if (mode !== 'replace') {
     const current = await client.query<Data>('item', { ids: [input.itemId], updates: 0 });
-    const now = toItem(first(current.items))?.columns.find(entry => entry.id === column.id)?.ids ?? [];
-    ids = mode === 'add' ? [...new Set([...now, ...given])] : now.filter(id => !given.includes(id));
+    const now = currentPeople(first(current.items), column.id);
+    const isGiven = (entry: { id: string; kind: string }) => entry.kind === 'person' && given.includes(entry.id);
+    entries =
+      mode === 'add'
+        ? [...now, ...given.filter(id => !now.some(entry => entry.kind === 'person' && entry.id === id)).map(id => ({ id, kind: 'person' as const }))]
+        : now.filter(entry => !isGiven(entry));
   }
-  const value = ids.length === 0 ? null : { personsAndTeams: ids.map(id => ({ id: Number(id), kind: 'person' })) };
+  const ids = entries.filter(entry => entry.kind === 'person').map(entry => entry.id);
+  const teamIds = entries.filter(entry => entry.kind === 'team').map(entry => entry.id);
+  const value = entries.length === 0 ? null : { personsAndTeams: entries.map(entry => ({ id: Number(entry.id), kind: entry.kind })) };
   const data = await client.mutate<Data>('changeValues', {
     boardId,
     itemId: input.itemId,
     values: JSON.stringify({ [column.id]: value }),
     labels: false,
   });
-  return { item: slim(data.change_multiple_column_values), columnId: column.id, userIds: ids };
+  return { item: slim(data.change_multiple_column_values), columnId: column.id, userIds: ids, ...(teamIds.length > 0 ? { teamIds } : {}) };
 }
 
 export async function moveItemToGroup(client: UpstreamClient, input: { itemId: string; groupId: string }) {

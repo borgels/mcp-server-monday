@@ -15,6 +15,7 @@ Reads:
 
 | Tool | Purpose |
 |---|---|
+| `monday_search_capabilities` | The tools that fit a question, by words in their names and descriptions (calls nothing at monday.com). |
 | `monday_check_connection` | The token's user and account, and the API version in use. |
 | `monday_list_workspaces` | Active workspaces. |
 | `monday_list_boards` | Boards, most recently used first, optionally in one workspace. |
@@ -140,7 +141,7 @@ Configuration is read from the environment (see `.env.example`). Invalid numbers
 | Variable | Default | Description |
 |---|---|---|
 | `MONDAY_API_KEY` | – | **Required.** API token (sent in the `Authorization` header). |
-| `MONDAY_API_VERSION` | `2026-10` | The monday.com API version sent in the `API-Version` header (`YYYY-01`, `-04`, `-07` or `-10`). |
+| `MONDAY_API_VERSION` | `2026-10` | The monday.com API version sent in the `API-Version` header (`YYYY-01`, `-04`, `-07` or `-10`; `2026-07` or later). |
 | `MONDAY_BASE_URL` | `https://api.monday.com` | API address; requests go to `/v2` below it. Only `api.monday.com` is accepted unless `MONDAY_ALLOW_CUSTOM_BASE_URL` is set. |
 | `MONDAY_ALLOW_CUSTOM_BASE_URL` | `false` | Allow another host (a local mock, say). |
 | `MONDAY_TIMEOUT_MS` | `30000` | Timeout per request attempt. |

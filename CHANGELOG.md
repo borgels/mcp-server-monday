@@ -5,7 +5,7 @@
 - First release: an MCP server and an embeddable gateway (`./gateway`) for
   the monday.com GraphQL API (version `2026-10`), built from the shared
   server template.
-- Reads: connection check, workspaces, boards, a board with its groups,
+- Reads: a search of the tools themselves, connection check, workspaces, boards, a board with its groups,
   columns and status labels, items with filters (group, name, people, status
   labels, date range) and cursor pages, one item with subitems and updates,
   my items, a board summary (per group, status and person, done and past

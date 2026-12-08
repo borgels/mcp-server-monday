@@ -173,6 +173,7 @@ describe('per-instance redaction', () => {
 
 /** Sample input per tool, used to check each tool's declared upstream requests. */
 const SAMPLE_INPUTS: Record<string, GatewayJsonObject> = {
+  search_capabilities: { query: 'status' },
   check_connection: {},
   list_workspaces: {},
   list_boards: { workspaceId: '501' },
@@ -218,7 +219,9 @@ describe('tool catalog', () => {
       expect(typeof broad).toBe('boolean');
       if (broad) expect(entry.riskLevel).toBe('read');
       expect(definition).toEqual(mondayGatewayTools.find(tool => tool.name === entry.name));
-      expect(upstream.length).toBeGreaterThan(0);
+      // Only the tool search calls nothing at monday.com.
+      if (entry.name === 'search_capabilities') expect(upstream).toEqual([]);
+      else expect(upstream.length).toBeGreaterThan(0);
       for (const operation of upstream) {
         expect(operation.method).toBe('POST');
         expect(operation.path).toBe('/v2');
@@ -271,6 +274,10 @@ describe('tool catalog', () => {
 
       const declared = entry.upstream.map(op => OPERATION_OF[op.operation]);
       const made = fetchImpl.mock.calls.map(([, init]) => opName(init));
+      if (entry.name === 'search_capabilities') {
+        expect(made).toEqual([]);
+        continue;
+      }
       expect(made.length, entry.name).toBeGreaterThan(0);
       for (const operation of made) {
         expect(declared, `${entry.name} sent ${operation}`).toContain(operation);

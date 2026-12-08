@@ -330,6 +330,21 @@ const updateItemRow = z.strictObject({
 
 export const MONDAY_TOOLS: ToolDefinition[] = [
   defineTool({
+    name: 'monday_search_capabilities',
+    title: 'Search monday.com capabilities',
+    description: 'Find the monday.com tools that fit a question, by words in their names and descriptions. Calls nothing at monday.com.',
+    inputShape: {
+      query: z.string().trim().max(200).optional().describe('Words to look for, e.g. "status" or "assign".'),
+      limit: z.number().int().min(1).max(50).optional().describe('Most tools to list (default 20).'),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: false,
+    summary: 'monday.com tools that fit.',
+    upstream: [],
+    functions: [],
+    handler: async (_client, input) => searchCapabilities(input),
+  }),
+  defineTool({
     name: 'monday_check_connection',
     title: 'Check monday.com connection',
     description: "Check that the token works: the token's user and account, and the API version in use.",
@@ -813,6 +828,33 @@ export function asBatchOutcome(tool: ToolDefinition, data: unknown): BatchOutcom
   if (!tool.batch || typeof data !== 'object' || data === null) return undefined;
   const outcome = data as Partial<BatchOutcome>;
   return Array.isArray(outcome.items) && typeof outcome.total === 'number' ? (outcome as BatchOutcome) : undefined;
+}
+
+/** Lowercase words of a text, letters and digits only. */
+function words(text: string): string[] {
+  return text.normalize('NFC').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(word => word.length >= 2);
+}
+
+/** The tools whose name, title or description share a word with the query, best first; all tools when none fits. */
+export function searchCapabilities(input: { query?: string; limit?: number }) {
+  const limit = input.limit ?? 20;
+  const asked = words(input.query ?? '');
+  const tools = MONDAY_TOOLS.filter(tool => tool.name !== 'monday_search_capabilities' && !isToolDisabled(tool.name));
+  const scored = tools.map((tool, order) => {
+    // A word in the name or title weighs more than one in the description.
+    const named = words(`${tool.name.replace(/_/g, ' ')} ${tool.title}`);
+    const described = words(tool.description);
+    const fits = (own: string[], word: string) => own.some(o => o === word || (o.length >= 4 && word.startsWith(o)));
+    const score = asked.reduce((sum, word) => sum + (fits(named, word) ? 2 : fits(described, word) ? 1 : 0), 0);
+    return { tool, order, score };
+  });
+  const hits = scored.filter(entry => entry.score > 0).sort((a, b) => b.score - a.score || a.order - b.order);
+  const listed = asked.length === 0 || hits.length === 0 ? scored : hits;
+  return {
+    query: input.query ?? '',
+    ...(asked.length > 0 && hits.length === 0 ? { note: 'Nothing fitted; every tool is listed.' } : {}),
+    tools: listed.slice(0, limit).map(({ tool }) => ({ name: tool.name, title: tool.title, description: tool.description })),
+  };
 }
 
 export function findTool(name: string): ToolDefinition | undefined {

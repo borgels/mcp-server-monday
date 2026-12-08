@@ -127,6 +127,7 @@ describe('MondayClient', () => {
   it('accepts only a quarterly API version', () => {
     expect(new MondayClient({ apiKey: 'k', apiVersion: '2027-01' }).apiVersion).toBe('2027-01');
     expect(() => new MondayClient({ apiKey: 'k', apiVersion: '2026-11' })).toThrow();
+    expect(() => new MondayClient({ apiKey: 'k', apiVersion: '2026-04' })).toThrow();
     expect(() => new MondayClient({ apiKey: 'k', apiVersion: 'latest' })).toThrow();
     process.env.MONDAY_API_VERSION = '2027-04';
     expect(new MondayClient({ apiKey: 'k' }).apiVersion).toBe('2027-04');
