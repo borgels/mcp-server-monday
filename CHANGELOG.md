@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Releases are GitHub releases with the package attached; the package is not
+  published to npm. The README installs from a release instead of `npx`.
+- The template's internal guide for new servers (docs/NEW-SERVER.md) is gone.
+
 ## 0.1.0
 
 - First release: an MCP server and an embeddable gateway (`./gateway`) for
