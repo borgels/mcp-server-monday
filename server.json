@@ -8,43 +8,5 @@
     "source": "github"
   },
   "version": "0.1.0",
-  "packages": [
-    {
-      "registryType": "npm",
-      "registryBaseUrl": "https://registry.npmjs.org",
-      "identifier": "@borgels/mcp-server-monday",
-      "version": "0.1.0",
-      "runtimeHint": "npx",
-      "transport": {
-        "type": "stdio"
-      },
-      "environmentVariables": [
-        {
-          "name": "MONDAY_API_KEY",
-          "description": "monday.com API token.",
-          "isRequired": true,
-          "isSecret": true
-        },
-        {
-          "name": "MONDAY_API_VERSION",
-          "description": "monday.com API version (default 2026-10)."
-        },
-        {
-          "name": "MONDAY_ENABLE_WRITES",
-          "description": "Enable the change tools.",
-          "format": "boolean",
-          "default": "false"
-        },
-        {
-          "name": "MONDAY_DISABLED_TOOLS",
-          "description": "Comma-separated tool names to disable."
-        },
-        {
-          "name": "MONDAY_AUDIT_LOG",
-          "description": "Path of the JSONL audit log. Change tools refuse to run if it cannot be written.",
-          "format": "filepath"
-        }
-      ]
-    }
-  ]
+  "websiteUrl": "https://github.com/borgels/mcp-server-monday#quick-start"
 }

@@ -76,17 +76,21 @@ The change tools take column values keyed by column id, or by a column title onl
 
 Requires Node.js 22 or later and a monday.com API token: in monday.com, open your profile picture, then **Developers**, then **API token** (admins and members can use the API; viewers and guests cannot). The token has the rights of its user in monday.com.
 
+The package is not on npm (the name `mcp-server-monday` there belongs to another project); install it from the tarball attached to a [GitHub release](https://github.com/borgels/mcp-server-monday/releases), for example with the GitHub CLI (replace `0.1.0` with the version you want):
+
 ```bash
-npx @borgels/mcp-server-monday
+gh release download v0.1.0 -R borgels/mcp-server-monday -p '*.tgz'
+npm install -g ./*mcp-server-monday-0.1.0.tgz
 ```
 
-Or build from source:
+This puts the `mcp-server-monday` command (the stdio server) on your PATH. Or build from source:
 
 ```bash
 git clone https://github.com/borgels/mcp-server-monday.git
 cd mcp-server-monday
 npm ci
 npm run build
+# the stdio server is then: node dist/transports/stdio.js
 ```
 
 Claude Code:
@@ -94,7 +98,7 @@ Claude Code:
 ```bash
 claude mcp add monday \
   --env MONDAY_API_KEY=<token> \
-  -- npx -y @borgels/mcp-server-monday
+  -- mcp-server-monday
 ```
 
 Claude Desktop (`claude_desktop_config.json`), or any client that launches stdio servers:
@@ -103,8 +107,7 @@ Claude Desktop (`claude_desktop_config.json`), or any client that launches stdio
 {
   "mcpServers": {
     "monday": {
-      "command": "npx",
-      "args": ["-y", "@borgels/mcp-server-monday"],
+      "command": "mcp-server-monday",
       "env": {
         "MONDAY_API_KEY": "<token>"
       }
@@ -112,6 +115,8 @@ Claude Desktop (`claude_desktop_config.json`), or any client that launches stdio
   }
 }
 ```
+
+From a source checkout, use `"command": "node"` with `"args": ["/path/to/mcp-server-monday/dist/transports/stdio.js"]` instead.
 
 ### Docker and HTTP
 
@@ -301,11 +306,9 @@ Project layout:
 
 ## Releasing
 
-1. Bump the version in `package.json`, `server.json` (`version` and the npm package `version`) and `src/version.ts`; tests and CI check that they agree. Update `CHANGELOG.md`. Merge.
+1. Bump the version in `package.json`, `server.json` (`version`) and `src/version.ts`; tests and CI check that they agree. Update `CHANGELOG.md`. Merge.
 2. Tag the merged commit and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`. Every version gets its tag, also one that is only used embedded, so each published or vendored package can be traced to its commit.
-3. `release.yml` tests, packs and publishes the tarball to npm through trusted publishing (no stored token; npm adds provenance when the repository is public), then publishes `server.json` to the MCP Registry. Versions already on npm or in the registry are skipped, so a failed run can be re-run. Pre-release tags (`vX.Y.Z-rc.1`) go to the npm dist-tag `next` and not to the registry. `publish.yml` pushes the `vX.Y.Z` image.
-
-The first version of a new package is published by hand; see the header of `.github/workflows/release.yml` (and [docs/NEW-SERVER.md](docs/NEW-SERVER.md)).
+3. `release.yml` tests and packs the tarball and attaches it to a GitHub release for the tag; `publish.yml` pushes the `vX.Y.Z` image. Publishing to npm and the MCP Registry is off until the package is on npm; the header of `.github/workflows/release.yml` says how to turn it on.
 
 ## License
 
